@@ -1,0 +1,5 @@
+/vendor/
+/composer.lock
+/ext/target/
+/ext/ntgcalls/
+/ext/Cargo.lock

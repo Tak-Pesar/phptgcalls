@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 
 fn main() {
     const LIB_TYPE: &str = "shared_libs";
+    const NTGCALLS_VERSION: &str = "v3.0.7";
 
     let manifest_dir = env::var("CARGO_MANIFEST_DIR").unwrap();
     let project_root = PathBuf::from(manifest_dir);
@@ -12,6 +13,8 @@ fn main() {
     let install_dir = project_root.join("ntgcalls");
 
     let target = env::var("TARGET").unwrap();
+
+    let version = env::var("NTGCALLS_VERSION").unwrap_or_else(|_| NTGCALLS_VERSION.to_string());
 
     // Detect platform //
     let (os, arch) = match target.as_str() {
@@ -28,8 +31,8 @@ fn main() {
     // Direct Link Construction //
     if !install_dir.join("lib").exists() {
         let download_url = format!(
-            "https://github.com/pytgcalls/ntgcalls/releases/latest/download/{}",
-            target_filename
+            "https://github.com/pytgcalls/ntgcalls/releases/download/{}/{}",
+            version, target_filename
         );
 
         println!("cargo:warning=Downloading direct from : {}", download_url);
@@ -56,6 +59,7 @@ fn main() {
     }
 
     println!("cargo:rerun-if-changed=ntgcalls");
+    println!("cargo:rerun-if-env-changed=NTGCALLS_VERSION");
 }
 
 fn download_file(url: &str, out_dir: &Path) {

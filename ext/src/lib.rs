@@ -1,32 +1,37 @@
-use libc::{c_int, c_void, c_char, uintptr_t};
+use libc::{c_int, c_void, c_char, size_t};
 use once_cell::sync::Lazy;
-use tokio::runtime::Runtime;
+use tokio::runtime::{Builder, Runtime};
 use tokio::io::AsyncWriteExt;
 use std::os::unix::io::AsRawFd;
 use std::os::unix::net::UnixStream;
 use std::sync::atomic::{AtomicI32, Ordering};
-use std::ffi::{CStr, CString};
-use std::borrow::Cow;
+use std::sync::{Arc, Mutex};
+use std::ffi::CString;
 use std::io::Write;
 use std::ptr;
-use std::time::Duration;
 use ext_php_rs::prelude::*;
 use ext_php_rs::types::{Zval, ZendHashTable};
-use ext_php_rs::convert::FromZval;
 use ext_php_rs::binary::Binary;
 use colored::*;
 
 pub mod tgcalls;
 pub mod helper;
 
+use helper::check;
+
 static RUNTIME: Lazy<Runtime> = Lazy::new(|| {
-    Runtime::new().expect("Failed to create Tokio runtime")
+    Builder::new_multi_thread()
+        .worker_threads(1)
+        .thread_name("phptgcalls")
+        .enable_all()
+        .build()
+        .expect("Failed to create Tokio runtime")
 });
 
 static LOG_MASK: AtomicI32 = AtomicI32::new(0);
 
 #[php_const]
-pub const PHP_TGCALLS_VERSION: &str = "0.0.1";
+pub const PHP_TGCALLS_VERSION: &str = "0.1.0";
 
 #[php_function]
 pub fn tgcalls_get_protocol() -> PhpResult<Zval> {
@@ -36,14 +41,18 @@ pub fn tgcalls_get_protocol() -> PhpResult<Zval> {
             max_layer: 0,
             udp_p2p: false,
             udp_reflector: false,
-            library_versions: std::ptr::null_mut(),
-            library_versions_size: 0,
+            library_versions: ptr::null_mut(),
+            library_versions_len: 0,
         };
 
-        let res = tgcalls::ntg_get_protocol(&mut proto);
+        check(tgcalls::ntg_get_protocol(&mut proto), "ntg_get_protocol")?;
 
-        if res != 0 {
-            return Err(PhpException::default(format!("Failed to get protocol : {}", res)));
+        let mut versions = Vec::new();
+
+        if !proto.library_versions.is_null() {
+            for i in 0..proto.library_versions_len {
+                versions.push(tgcalls::read_string(*proto.library_versions.add(i)));
+            }
         }
 
         let mut arr = ZendHashTable::new();
@@ -52,7 +61,9 @@ pub fn tgcalls_get_protocol() -> PhpResult<Zval> {
         arr.insert("max_layer", proto.max_layer).ok();
         arr.insert("udp_p2p", proto.udp_p2p).ok();
         arr.insert("udp_reflector", proto.udp_reflector).ok();
-        arr.insert("library_versions", proto.get_library_versions()).ok();
+        arr.insert("library_versions", versions).ok();
+
+        tgcalls::ntg_protocol_free(&mut proto);
 
         let mut zval = Zval::new();
 
@@ -66,33 +77,29 @@ pub fn tgcalls_get_protocol() -> PhpResult<Zval> {
 pub fn tgcalls_get_media_devices() -> PhpResult<Zval> {
     unsafe {
         let mut devices = tgcalls::ntg_media_devices_struct {
-            microphone: std::ptr::null_mut(),
-            size_microphone: 0,
-            speaker: std::ptr::null_mut(),
-            size_speaker: 0,
-            camera: std::ptr::null_mut(),
-            size_camera: 0,
-            screen: std::ptr::null_mut(),
-            size_screen: 0,
+            microphone: ptr::null_mut(),
+            microphone_len: 0,
+            speaker: ptr::null_mut(),
+            speaker_len: 0,
+            camera: ptr::null_mut(),
+            camera_len: 0,
+            screen: ptr::null_mut(),
+            screen_len: 0,
         };
 
-        let res = tgcalls::ntg_get_media_devices(&mut devices);
+        check(tgcalls::ntg_get_media_devices(&mut devices), "ntg_get_media_devices")?;
 
-        if res != 0 {
-            return Err(PhpException::default(format!("Failed : {}", res)));
-        }
-
-        let convert_list = |ptr: *mut tgcalls::ntg_device_info_struct, size: i32| -> Zval {
+        let convert_list = |ptr: *mut tgcalls::ntg_device_info_struct, size: size_t| -> Zval {
             let mut list = ZendHashTable::new();
 
-            if !ptr.is_null() && size > 0 {
-                for i in 0..size as isize {
-                    let device_struct = (*ptr.offset(i)).clone();
+            if !ptr.is_null() {
+                for i in 0..size {
+                    let device_struct = *ptr.add(i);
 
                     let mut props = ZendHashTable::new();
 
-                    props.insert("name", device_struct.get_name()).ok();
-                    props.insert("metadata", device_struct.get_metadata()).ok();
+                    props.insert("name", tgcalls::read_string(device_struct.name)).ok();
+                    props.insert("metadata", tgcalls::read_string(device_struct.metadata)).ok();
 
                     let mut device = Zval::new();
 
@@ -110,10 +117,12 @@ pub fn tgcalls_get_media_devices() -> PhpResult<Zval> {
 
         let mut arr = ZendHashTable::new();
 
-        arr.insert("microphone", convert_list(devices.microphone, devices.size_microphone)).ok();
-        arr.insert("speaker", convert_list(devices.speaker, devices.size_speaker)).ok();
-        arr.insert("camera", convert_list(devices.camera, devices.size_camera)).ok();
-        arr.insert("screen", convert_list(devices.screen, devices.size_screen)).ok();
+        arr.insert("microphone", convert_list(devices.microphone, devices.microphone_len)).ok();
+        arr.insert("speaker", convert_list(devices.speaker, devices.speaker_len)).ok();
+        arr.insert("camera", convert_list(devices.camera, devices.camera_len)).ok();
+        arr.insert("screen", convert_list(devices.screen, devices.screen_len)).ok();
+
+        tgcalls::ntg_media_devices_free(&mut devices);
 
         let mut zval = Zval::new();
 
@@ -124,55 +133,59 @@ pub fn tgcalls_get_media_devices() -> PhpResult<Zval> {
 }
 
 #[php_function]
-pub fn tgcalls_get_version() -> PhpResult<String> {
+pub fn tgcalls_get_version() -> String {
     unsafe {
-        let mut buffer: *mut c_char = std::ptr::null_mut();
+        tgcalls::read_string(tgcalls::ntg_get_version())
+    }
+}
 
-        let res = tgcalls::ntg_get_version(&mut buffer);
+#[php_function]
+pub fn tgcalls_ping() -> PhpResult<String> {
+    unsafe {
+        let mut buffer: *mut c_char = ptr::null_mut();
 
-        if res != 0 || buffer.is_null() {
-            return Err(PhpException::default("Failed to get version string".to_string()));
-        }
+        check(tgcalls::ntg_ping(&mut buffer), "ntg_ping")?;
 
-        Ok(CStr::from_ptr(buffer).to_string_lossy().into_owned())
+        let pong = tgcalls::read_string(buffer);
+
+        tgcalls::ntg_string_free(buffer);
+
+        Ok(pong)
     }
 }
 
 #[php_function]
 pub fn tgcalls_enable_glib_loop(enable: bool) -> bool {
     unsafe {
-        tgcalls::ntg_enable_g_lib_loop(enable) == 0
+        tgcalls::ntg_enable_glib_loop(enable) == 0
     }
 }
 
-unsafe extern "C" fn log_handler(log_message: tgcalls::ntg_log_message_struct) {
+unsafe extern "C" fn log_handler(log_message: tgcalls::ntg_log_message_struct, _user_data: *mut c_void) {
 
     let mask = LOG_MASK.load(Ordering::Relaxed);
 
-    if mask == 0 || (log_message.level as i32 & mask) == 0 {
+    if mask == 0 || (log_message.level & mask) == 0 {
         return;
     }
 
-    let message = unsafe {
-        if !log_message.message.is_null() {
-            CStr::from_ptr(log_message.message).to_string_lossy()
-        } else {
-            Cow::Borrowed("No message")
-        }
+    let message = if log_message.message.is_null() {
+        "No message".to_string()
+    } else {
+        tgcalls::read_string(log_message.message)
     };
 
-    let file = unsafe {
-        if !log_message.file.is_null() {
-            CStr::from_ptr(log_message.file).to_string_lossy()
-        } else {
-            Cow::Borrowed("unknown")
-        }
+    let file = if log_message.file.is_null() {
+        "unknown".to_string()
+    } else {
+        tgcalls::read_string(log_message.file)
     };
+
     let level = match log_message.level {
-        tgcalls::ntg_log_level_enum::NTG_LOG_ERROR => "ERROR".red().bold(),
-        tgcalls::ntg_log_level_enum::NTG_LOG_WARNING => "WARN".yellow().bold(),
-        tgcalls::ntg_log_level_enum::NTG_LOG_INFO => "INFO".green(),
-        tgcalls::ntg_log_level_enum::NTG_LOG_DEBUG => "DEBUG".blue(),
+        8 => "ERROR".red().bold(),
+        4 => "WARN".yellow().bold(),
+        2 => "INFO".green(),
+        1 => "DEBUG".blue(),
         _ => "UNKNOWN".purple(),
     };
 
@@ -190,985 +203,837 @@ unsafe extern "C" fn log_handler(log_message: tgcalls::ntg_log_message_struct) {
 #[php_function]
 pub fn tgcalls_set_log_level(mask: i32) {
     LOG_MASK.store(mask, Ordering::Relaxed);
-    if mask != 0 {
-        unsafe {
-            tgcalls::ntg_register_logger(Some(log_handler));
+    unsafe {
+        if mask != 0 {
+            tgcalls::ntg_set_log_callback(Some(log_handler), ptr::null_mut());
+        } else {
+            tgcalls::ntg_set_log_callback(None, ptr::null_mut());
         }
     }
 }
 
-pub trait AsyncCommandHandler {
-    fn get_handle(&self) -> uintptr_t;
+pub struct Instance {
+    handle: *mut tgcalls::ntg_instance_struct,
+    senders: Mutex<Vec<Arc<helper::EventSender>>>,
+}
 
-    fn execute_async(
-        &self,
-        chat_id: i64,
-        func: unsafe extern "C" fn(uintptr_t, i64, tgcalls::ntg_async_struct) -> i32,
-        timeout: u64
-    ) -> PhpResult<bool> {
+unsafe impl Send for Instance {}
+
+unsafe impl Sync for Instance {}
+
+impl Drop for Instance {
+    fn drop(&mut self) {
         unsafe {
-            let mut f = helper::NtgFuture::new();
-
-            let res = func(self.get_handle(), chat_id, f.as_async_struct());
-
-            if res != 0 {
-                return Err(PhpException::default(format!("C Command failed : {}", res)));
-            }
-
-            match f.wait_timeout(std::time::Duration::from_secs(timeout)) {
-                Ok(0) => Ok(true),
-                Ok(code) => Err(PhpException::default(format!("Async error : {}", code))),
-                Err(e) => Err(PhpException::default(format!("Timeout : {}", e))),
+            if !self.handle.is_null() {
+                tgcalls::ntg_instance_destroy(self.handle);
             }
         }
     }
 }
 
-impl AsyncCommandHandler for TgcallsClient {
-    fn get_handle(&self) -> uintptr_t {
-        self.client_handle
-    }
-}
-
-#[derive(Clone)]
 #[php_class]
 pub struct TgcallsClient {
-    client_handle: uintptr_t,
+    instance: Arc<Instance>,
     peer_id: i64,
 }
 
+impl TgcallsClient {
+    fn handle(&self) -> *mut tgcalls::ntg_instance_struct {
+        self.instance.handle
+    }
+
+    fn toggle(
+        &self,
+        func: unsafe extern "C" fn(*mut tgcalls::ntg_instance_struct, i64, *mut bool) -> c_int,
+        name: &str
+    ) -> PhpResult<bool> {
+        unsafe {
+            let mut changed = false;
+
+            check(func(self.handle(), self.peer_id, &mut changed), name)?;
+
+            Ok(changed)
+        }
+    }
+
+    fn take_string(buffer: *mut c_char) -> String {
+        unsafe {
+            let value = tgcalls::read_string(buffer);
+
+            if !buffer.is_null() {
+                tgcalls::ntg_string_free(buffer);
+            }
+
+            value
+        }
+    }
+}
+
 #[php_impl]
+#[php(change_method_case = "snake_case")]
 impl TgcallsClient {
 
-    pub fn __construct(peer_id: i64) -> Self {
+    pub fn __construct(peer_id: i64) -> PhpResult<Self> {
         unsafe {
-            let handle = tgcalls::ntg_init();
-            TgcallsClient {
-                client_handle: handle,
-                peer_id: peer_id,
+            let handle = tgcalls::ntg_instance_create();
+
+            if handle.is_null() {
+                return Err(PhpException::from_message("ntg_instance_create failed".to_string()));
             }
+
+            Ok(TgcallsClient {
+                instance: Arc::new(Instance { handle, senders: Mutex::new(Vec::new()) }),
+                peer_id,
+            })
         }
     }
 
-    pub fn __destruct(&self) {
+    #[php(defaults(p2p = false))]
+    pub fn create(&self, p2p: bool) -> PhpResult<String> {
         unsafe {
-            if self.client_handle != 0 {
-                tgcalls::ntg_destroy(self.client_handle);
-            }
-        }
-    }
+            if p2p {
+                check(tgcalls::ntg_create_p2p_call(self.handle(), self.peer_id), "ntg_create_p2p_call")?;
 
-    #[php(defaults(p2p = false,timeout = 10u64))]
-    pub fn create(&self, p2p: bool, timeout: u64) -> PhpResult<String> {
-        unsafe {
-            let mut f = helper::NtgFuture::new();
-
-            let mut out_buffer: *mut c_char = ptr::null_mut();
-
-            let create_res = if p2p {
-                tgcalls::ntg_create_p2p(
-                    self.client_handle,
-                    self.peer_id,
-                    f.as_async_struct()
-                )
+                Ok(String::new())
             } else {
-                tgcalls::ntg_create(
-                    self.client_handle,
-                    self.peer_id,
-                    &mut out_buffer,
-                    f.as_async_struct()
-                )
+                let mut out_buffer: *mut c_char = ptr::null_mut();
+
+                check(tgcalls::ntg_create_call(self.handle(), self.peer_id, &mut out_buffer), "ntg_create_call")?;
+
+                Ok(Self::take_string(out_buffer))
+            }
+        }
+    }
+
+    pub fn set_stream(&self, stream_mode: tgcalls::ntg_stream_mode_enum, desc: &tgcalls::MediaDescription) -> PhpResult<bool> {
+        unsafe {
+            let mut inputs: Vec<CString> = Vec::new();
+
+            let mut audio = |source: &Option<tgcalls::AudioDescription>| -> PhpResult<Option<tgcalls::ntg_audio_description_struct>> {
+                match source {
+                    Some(description) => {
+                        let input = tgcalls::make_string(&description.input)?;
+                        let raw = tgcalls::ntg_audio_description_struct {
+                            media_source: description.media_source as c_int,
+                            sample_rate: description.sample_rate,
+                            channel_count: description.channel_count,
+                            input: input.as_ptr() as *mut c_char,
+                            keep_open: description.keep_open,
+                        };
+                        inputs.push(input);
+                        Ok(Some(raw))
+                    },
+                    None => Ok(None),
+                }
             };
 
-            if create_res != 0 {
-                return Err(PhpException::default(format!("ntg_create failed with code : {}", create_res)));
-            }
+            let mut microphone = audio(&desc.microphone)?;
+            let mut speaker = audio(&desc.speaker)?;
 
-            match f.wait_timeout(Duration::from_secs(timeout)) {
-                Ok(0) => {
-                    if !out_buffer.is_null() {
-                        Ok(CStr::from_ptr(out_buffer).to_string_lossy().into_owned())
-                    } else {
-                        Ok(String::new())
-                    }
-                },
-                Ok(code) => return Err(PhpException::default(format!("Async create failed with error code : {}", code))),
-                Err(e) => return Err(PhpException::default(format!("Timeout in create : {}", e))),
-            }
+            let mut video = |source: &Option<tgcalls::VideoDescription>| -> PhpResult<Option<tgcalls::ntg_video_description_struct>> {
+                match source {
+                    Some(description) => {
+                        let input = tgcalls::make_string(&description.input)?;
+                        let raw = tgcalls::ntg_video_description_struct {
+                            media_source: description.media_source as c_int,
+                            width: description.width,
+                            height: description.height,
+                            fps: description.fps,
+                            input: input.as_ptr() as *mut c_char,
+                            keep_open: description.keep_open,
+                        };
+                        inputs.push(input);
+                        Ok(Some(raw))
+                    },
+                    None => Ok(None),
+                }
+            };
+
+            let mut camera = video(&desc.camera)?;
+            let mut screen = video(&desc.screen)?;
+
+            let media = tgcalls::ntg_media_description_struct {
+                microphone: microphone.as_mut().map_or(ptr::null_mut(), |raw| raw as *mut _),
+                speaker: speaker.as_mut().map_or(ptr::null_mut(), |raw| raw as *mut _),
+                camera: camera.as_mut().map_or(ptr::null_mut(), |raw| raw as *mut _),
+                screen: screen.as_mut().map_or(ptr::null_mut(), |raw| raw as *mut _),
+            };
+
+            check(tgcalls::ntg_set_stream_sources(self.handle(), self.peer_id, stream_mode as c_int, media), "ntg_set_stream_sources")?;
+
+            Ok(true)
         }
     }
 
-    #[php(change_case = "snake_case")]
-    #[php(defaults(timeout = 10u64))]
-    pub fn set_stream(&self, stream_mode: tgcalls::ntg_stream_mode_enum, desc: &tgcalls::ntg_media_description_struct, timeout: u64) -> PhpResult<bool> {
+    #[php(defaults(presentation = false))]
+    pub fn connect(&self, params_json: String, presentation: bool) -> PhpResult<bool> {
         unsafe {
-            let mut f_source = helper::NtgFuture::new();
+            let c_connect_data = tgcalls::make_string(&params_json)?;
 
-            let source_res = tgcalls::ntg_set_stream_sources(
-                self.client_handle,
-                self.peer_id,
-                stream_mode,
-                *desc,
-                f_source.as_async_struct()
-            );
+            check(tgcalls::ntg_connect(self.handle(), self.peer_id, c_connect_data.as_ptr(), presentation), "ntg_connect")?;
 
-            if source_res != 0 {
-                return Err(PhpException::default(format!("ntg_set_stream_sources failed : {}", source_res)));
-            }
-
-            match f_source.wait_timeout(Duration::from_secs(timeout)) {
-                Ok(0) => Ok(true),
-                Ok(code) => return Err(PhpException::default(format!("Async set_stream failed : {}", code))),
-                Err(e) => return Err(PhpException::default(format!("Timeout in set_stream : {}", e))),
-            }
+            Ok(true)
         }
     }
 
-    #[php(defaults(presentation = false,timeout = 10u64))]
-    pub fn connect(&self, params_json: String, presentation: bool, timeout: u64) -> PhpResult<bool> {
-        unsafe {
-            let mut f = helper::NtgFuture::new();
-
-            let c_connect_data = CString::new(params_json).map_err(|e| PhpException::default(e.to_string()))?;
-
-            let connect_res = tgcalls::ntg_connect(
-                self.client_handle,
-                self.peer_id,
-                c_connect_data.as_ptr() as *mut c_char,
-                presentation,
-                f.as_async_struct()
-            );
-
-            if connect_res != 0 {
-                return Err(PhpException::default(format!("ntg_connect immediate fail : {}", connect_res)));
-            }
-
-            match f.wait_timeout(Duration::from_secs(timeout)) {
-                Ok(0) => Ok(true),
-                Ok(code) => Err(PhpException::default(format!("Async connect failed with code : {}", code))),
-                Err(e) => Err(PhpException::default(format!("Timeout in connect : {}", e))),
-            }
-        }
-    }
-
-    #[php(change_case = "snake_case")]
-    #[php(defaults(timeout = 10u64))]
     pub fn init_exchange(
         &self,
-        dh_config: &tgcalls::ntg_dh_config_struct,
-        g_a_hash: Option<Binary<u8>>,
-        timeout: u64
+        dh_config: &tgcalls::DhConfig,
+        g_a_hash: Option<Binary<u8>>
     ) -> PhpResult<Binary<u8>> {
         unsafe {
-            let mut f = helper::NtgFuture::new();
-
-            let mut out_buffer: *mut u8 = std::ptr::null_mut();
-            let mut out_size: i32 = 0;
+            let mut out_buffer: *mut u8 = ptr::null_mut();
+            let mut out_size: size_t = 0;
 
             let (g_a_ptr, g_a_len) = if let Some(ref bin) = g_a_hash {
-                (bin.as_ptr(), bin.len() as c_int)
+                (tgcalls::bytes_pointer(bin), bin.len())
             } else {
                 (ptr::null(), 0)
             };
 
-            let exchange_res = tgcalls::ntg_init_exchange(
-                self.client_handle,
+            let config = tgcalls::ntg_dh_config_struct {
+                g: dh_config.g,
+                p: tgcalls::bytes_pointer(&dh_config.p) as *mut u8,
+                p_len: dh_config.p.len(),
+                random: tgcalls::bytes_pointer(&dh_config.random) as *mut u8,
+                random_len: dh_config.random.len(),
+            };
+
+            check(tgcalls::ntg_init_exchange(
+                self.handle(),
                 self.peer_id,
-                dh_config as *const _ as *mut _,
+                config,
                 g_a_ptr,
                 g_a_len,
                 &mut out_buffer,
-                &mut out_size,
-                f.as_async_struct()
-            );
+                &mut out_size
+            ), "ntg_init_exchange")?;
 
-            if exchange_res != 0 {
-                return Err(PhpException::default(format!("ntg_init_exchange failed with code : {}", exchange_res)));
+            let g_a_or_b = tgcalls::read_bytes(out_buffer, out_size);
+
+            if !out_buffer.is_null() {
+                tgcalls::ntg_bytes_free(out_buffer as *mut c_void);
             }
 
-            match f.wait_timeout(Duration::from_secs(timeout)) {
-                Ok(0) => {
-                    if !out_buffer.is_null() && out_size > 0 {
-                        let slice = std::slice::from_raw_parts(out_buffer, out_size as usize);
-                        Ok(Binary::from(slice.to_vec()))
-                    } else {
-                        Ok(Binary::from(Vec::new()))
-                    }
-                },
-                Ok(code) => return Err(PhpException::default(format!("Async init_exchange failed with error code : {}", code))),
-                Err(e) => return Err(PhpException::default(format!("Timeout in init_exchange : {}", e))),
-            }
+            Ok(Binary::from(g_a_or_b))
         }
     }
 
-    #[php(change_case = "snake_case")]
-    #[php(defaults(timeout = 10u64))]
     pub fn exchange_keys(
         &self,
         g_a_or_b: Binary<u8>,
-        fingerprint: Option<i64>,
-        timeout: u64
-    ) -> PhpResult<tgcalls::ntg_auth_params_struct> {
+        fingerprint: Option<i64>
+    ) -> PhpResult<tgcalls::AuthParams> {
         unsafe {
-            let mut f = helper::NtgFuture::new();
-
             let mut auth_params = tgcalls::ntg_auth_params_struct {
-                g_a_or_b: std::ptr::null_mut(),
-                size_g_a_b: 0,
                 key_fingerprint: 0,
+                g_a_or_b: ptr::null_mut(),
+                g_a_or_b_len: 0,
             };
 
-            let fp: i64 = fingerprint.unwrap_or(0);
-
-            let exchange_res = tgcalls::ntg_exchange_keys(
-                self.client_handle,
+            check(tgcalls::ntg_exchange_keys(
+                self.handle(),
                 self.peer_id,
-                g_a_or_b.as_ptr(),
-                g_a_or_b.len() as i32,
-                fp,
-                &mut auth_params,
-                f.as_async_struct()
-            );
+                tgcalls::bytes_pointer(&g_a_or_b),
+                g_a_or_b.len(),
+                fingerprint.unwrap_or(0),
+                &mut auth_params
+            ), "ntg_exchange_keys")?;
 
-            if exchange_res != 0 {
-                return Err(PhpException::default(format!("ntg_exchange_keys failed with code : {}", exchange_res)));
-            }
+            let result = tgcalls::AuthParams {
+                g_a_or_b: tgcalls::read_bytes(auth_params.g_a_or_b, auth_params.g_a_or_b_len),
+                key_fingerprint: auth_params.key_fingerprint,
+            };
 
-            match f.wait_timeout(Duration::from_secs(timeout)) {
-                Ok(0) => Ok(auth_params),
-                Ok(code) => return Err(PhpException::default(format!("Async exchange_keys failed with error code : {}", code))),
-                Err(e) => return Err(PhpException::default(format!("Timeout in exchange_keys : {}", e))),
-            }
+            tgcalls::ntg_auth_params_free(&mut auth_params);
+
+            Ok(result)
         }
     }
 
-    #[php(change_case = "snake_case")]
-    #[php(defaults(timeout = 10u64))]
     pub fn skip_exchange(
         &self,
         encryption_key: Binary<u8>,
-        is_outgoing: bool,
-        timeout: u64
+        is_outgoing: bool
     ) -> PhpResult<bool> {
         unsafe {
-            let mut f = helper::NtgFuture::new();
-
-            let exchange_res = tgcalls::ntg_skip_exchange(
-                self.client_handle,
+            check(tgcalls::ntg_skip_exchange(
+                self.handle(),
                 self.peer_id,
-                encryption_key.as_ptr(),
-                encryption_key.len() as i32,
-                is_outgoing,
-                f.as_async_struct()
-            );
+                tgcalls::bytes_pointer(&encryption_key),
+                encryption_key.len(),
+                is_outgoing
+            ), "ntg_skip_exchange")?;
 
-            if exchange_res != 0 {
-                return Err(PhpException::default(format!("ntg_skip_exchange failed with code : {}", exchange_res)));
-            }
-
-            match f.wait_timeout(Duration::from_secs(timeout)) {
-                Ok(0) => Ok(true),
-                Ok(code) => return Err(PhpException::default(format!("Async skip_exchange failed with error code : {}", code))),
-                Err(e) => return Err(PhpException::default(format!("Timeout in skip_exchange : {}", e))),
-            }
+            Ok(true)
         }
     }
 
-    #[php(change_case = "snake_case")]
-    #[php(defaults(timeout = 10u64))]
     pub fn connect_peer(
         &self,
         servers: &Zval,
         protocol_versions: Vec<String>,
         p2p_allowed: bool,
-        timeout: u64
+        custom_parameters: Option<String>
     ) -> PhpResult<bool> {
         unsafe {
-            let mut f = helper::NtgFuture::new();
-
+            let mut strings: Vec<CString> = Vec::new();
+            let mut tags: Vec<Vec<u8>> = Vec::new();
             let mut c_servers: Vec<tgcalls::ntg_rtc_server_struct> = Vec::new();
 
             if let Some(hashtable) = servers.array() {
                 for (_idx, val) in hashtable.iter() {
-                    if let Some(server_ref) = <&tgcalls::ntg_rtc_server_struct>::from_zval(val) {
-                        c_servers.push(*server_ref);
+                    let server = val.try_extract::<ClassRef<tgcalls::RtcServer>>()?;
+
+                    for value in [&server.ipv4, &server.ipv6, &server.username, &server.password] {
+                        strings.push(tgcalls::make_string(value)?);
                     }
+                    tags.push(server.peer_tag.clone());
+
+                    let fields = &strings[strings.len() - 4..];
+                    let tag = &tags[tags.len() - 1];
+
+                    c_servers.push(tgcalls::ntg_rtc_server_struct {
+                        id: server.id as u64,
+                        ipv4: fields[0].as_ptr() as *mut c_char,
+                        ipv6: fields[1].as_ptr() as *mut c_char,
+                        port: server.port,
+                        username: fields[2].as_ptr() as *mut c_char,
+                        password: fields[3].as_ptr() as *mut c_char,
+                        turn: server.turn,
+                        stun: server.stun,
+                        tcp: server.tcp,
+                        peer_tag: tgcalls::bytes_pointer(tag) as *mut u8,
+                        peer_tag_len: tag.len(),
+                    });
                 }
             }
 
-            let c_strings: Vec<*mut c_char> = protocol_versions.into_iter().map(|s| CString::new(s).unwrap().into_raw()).collect();
-            let mut c_versions = c_strings.into_boxed_slice();
+            let mut versions: Vec<CString> = Vec::new();
 
-            let connect_res = tgcalls::ntg_connect_p2p(
-                self.client_handle,
+            for version in protocol_versions.iter() {
+                versions.push(tgcalls::make_string(version)?);
+            }
+
+            let c_versions: Vec<*const c_char> = versions.iter().map(|s| s.as_ptr()).collect();
+
+            let parameters = match custom_parameters {
+                Some(ref value) if !value.is_empty() => Some(tgcalls::make_string(value)?),
+                _ => None,
+            };
+
+            check(tgcalls::ntg_connect_p2p(
+                self.handle(),
                 self.peer_id,
-                c_servers.as_mut_ptr(),
-                c_servers.len() as i32,
-                c_versions.as_mut_ptr(),
-                c_versions.len() as i32,
+                if c_servers.is_empty() { ptr::null() } else { c_servers.as_ptr() },
+                c_servers.len(),
+                if c_versions.is_empty() { ptr::null() } else { c_versions.as_ptr() },
+                c_versions.len(),
                 p2p_allowed,
-                f.as_async_struct()
-            );
+                parameters.as_ref().map_or(ptr::null(), |s| s.as_ptr())
+            ), "ntg_connect_p2p")?;
 
-            if connect_res != 0 {
-                return Err(PhpException::default(format!("ntg_connect_p2p failed with code : {}", connect_res)));
-            }
-
-            match f.wait_timeout(Duration::from_secs(timeout)) {
-                Ok(0) => Ok(true),
-                Ok(code) => return Err(PhpException::default(format!("Async connect_p2p failed with error code : {}", code))),
-                Err(e) => return Err(PhpException::default(format!("Timeout in connect_p2p : {}", e))),
-            }
+            Ok(true)
         }
     }
 
-    #[php(change_case = "snake_case")]
-    #[php(defaults(timeout = 10u64))]
-    pub fn send_signaling_data(
-        &self,
-        mut data: Binary<u8>,
-        timeout: u64
-    ) -> PhpResult<bool> {
+    pub fn send_signaling_data(&self, data: Binary<u8>) -> PhpResult<bool> {
         unsafe {
-            let mut f = helper::NtgFuture::new();
-
-            let signaling_res = tgcalls::ntg_send_signaling_data(
-                self.client_handle,
+            check(tgcalls::ntg_send_signaling_data(
+                self.handle(),
                 self.peer_id,
-                data.as_mut_ptr(),
-                data.len() as i32,
-                f.as_async_struct()
-            );
+                tgcalls::bytes_pointer(&data),
+                data.len()
+            ), "ntg_send_signaling_data")?;
 
-            if signaling_res != 0 {
-                return Err(PhpException::default(format!("ntg_send_signaling_data failed with code : {}", signaling_res)));
-            }
-
-            match f.wait_timeout(Duration::from_secs(timeout)) {
-                Ok(0) => Ok(true),
-                Ok(code) => return Err(PhpException::default(format!("Async send_signaling_data failed with error code : {}", code))),
-                Err(e) => return Err(PhpException::default(format!("Timeout in send_signaling_data : {}", e))),
-            }
+            Ok(true)
         }
     }
 
-    #[php(change_case = "snake_case")]
-    #[php(defaults(timeout = 10u64))]
-    pub fn init_presentation(&self, timeout: u64) -> PhpResult<Vec<String>> {
+    pub fn init_presentation(&self) -> PhpResult<String> {
         unsafe {
-            let mut f = helper::NtgFuture::new();
+            let mut out_buffer: *mut c_char = ptr::null_mut();
 
-            let mut out_buffer: *mut c_char = std::ptr::null_mut();
+            check(tgcalls::ntg_init_presentation(self.handle(), self.peer_id, &mut out_buffer), "ntg_init_presentation")?;
 
-            let presentation_res = tgcalls::ntg_init_presentation(
-                self.client_handle,
-                self.peer_id,
-                &mut out_buffer,
-                f.as_async_struct()
-            );
-
-            if presentation_res != 0 {
-                return Err(PhpException::default(format!("ntg_init_presentation failed with code : {}", presentation_res)));
-            }
-
-            match f.wait_timeout(Duration::from_secs(timeout)) {
-                Ok(0) => {
-                    if !out_buffer.is_null() {
-                        let s = CStr::from_ptr(out_buffer).to_string_lossy().into_owned();
-                        Ok(vec![s]) 
-                    } else {
-                        Ok(Vec::new())
-                    }
-                },
-                Ok(code) => Err(PhpException::default(format!("Async init_presentation failed with error code : {}", code))),
-                Err(e) => Err(PhpException::default(format!("Timeout in init_presentation : {}", e))),
-            }
+            Ok(Self::take_string(out_buffer))
         }
     }
 
-    #[php(change_case = "snake_case")]
-    #[php(defaults(timeout = 10u64))]
+    #[php(defaults(user_id = 0))]
     pub fn add_incoming_video(
         &self,
         endpoint: String,
         ssrc_groups: &Zval,
-        timeout: u64
+        user_id: i64
     ) -> PhpResult<u32> {
         unsafe {
-            let mut f = helper::NtgFuture::new();
+            let c_endpoint = tgcalls::make_string(&endpoint)?;
 
-            let c_endpoint = CString::new(endpoint).unwrap().into_raw();
-
-            let mut c_ssrc_groups: Vec<tgcalls::ntg_ssrc_group_struct> = Vec::new();
+            let mut semantics: Vec<CString> = Vec::new();
+            let mut sources: Vec<Vec<u32>> = Vec::new();
 
             if let Some(arr) = ssrc_groups.array() {
                 for (_, val) in arr.iter() {
-                    if let Some(g_ref) = <&tgcalls::ntg_ssrc_group_struct>::from_zval(val) {
-                        c_ssrc_groups.push(g_ref.clone());
-                    }
+                    let group = val.try_extract::<ClassRef<tgcalls::SsrcGroup>>()?;
+
+                    semantics.push(tgcalls::make_string(&group.semantics)?);
+                    sources.push(group.ssrcs.iter().map(|&x| x as u32).collect());
                 }
             }
 
+            let c_ssrc_groups: Vec<tgcalls::ntg_ssrc_group_struct> = semantics.iter().zip(sources.iter()).map(|(name, ssrcs)| tgcalls::ntg_ssrc_group_struct {
+                semantics: name.as_ptr() as *mut c_char,
+                ssrcs: if ssrcs.is_empty() { ptr::null_mut() } else { ssrcs.as_ptr() as *mut u32 },
+                ssrcs_len: ssrcs.len(),
+            }).collect();
+
             let mut out_buffer: u32 = 0;
 
-            let add_res = tgcalls::ntg_add_incoming_video(
-                self.client_handle,
+            check(tgcalls::ntg_add_incoming_video(
+                self.handle(),
                 self.peer_id,
-                c_endpoint,
-                c_ssrc_groups.as_mut_ptr(),
-                c_ssrc_groups.len() as i32,
-                &mut out_buffer,
-                f.as_async_struct()
-            );
+                user_id,
+                c_endpoint.as_ptr(),
+                if c_ssrc_groups.is_empty() { ptr::null() } else { c_ssrc_groups.as_ptr() },
+                c_ssrc_groups.len(),
+                &mut out_buffer
+            ), "ntg_add_incoming_video")?;
 
-            if add_res != 0 {
-                return Err(PhpException::default(format!("ntg_add_incoming_video failed with code : {}", add_res)));
-            }
-
-            match f.wait_timeout(Duration::from_secs(timeout)) {
-                Ok(0) => Ok(out_buffer),
-                Ok(code) => Err(PhpException::default(format!("Async add_incoming_video failed with error code : {}", code))),
-                Err(e) => Err(PhpException::default(format!("Timeout in add_incoming_video : {}", e))),
-            }
+            Ok(out_buffer)
         }
     }
 
-    #[php(change_case = "snake_case")]
-    #[php(defaults(timeout = 10u64))]
-    pub fn remove_incoming_video(&self, endpoint: String, timeout: u64) -> PhpResult<bool> {
+    pub fn remove_incoming_video(&self, endpoint: String) -> PhpResult<bool> {
         unsafe {
-            let mut f = helper::NtgFuture::new();
+            let c_endpoint = tgcalls::make_string(&endpoint)?;
 
-            let c_endpoint = CString::new(endpoint).unwrap().into_raw();
+            let mut removed = false;
 
-            let remove_res = tgcalls::ntg_remove_incoming_video(
-                self.client_handle,
-                self.peer_id,
-                c_endpoint,
-                f.as_async_struct()
-            );
+            check(tgcalls::ntg_remove_incoming_video(self.handle(), self.peer_id, c_endpoint.as_ptr(), &mut removed), "ntg_remove_incoming_video")?;
 
-            if remove_res != 0 {
-                return Err(PhpException::default(format!("ntg_remove_incoming_video failed with code : {}", remove_res)));
-            }
-
-            match f.wait_timeout(Duration::from_secs(timeout)) {
-                Ok(0) => Ok(true),
-                Ok(code) => Err(PhpException::default(format!("Async remove_incoming_video failed with error code : {}", code))),
-                Err(e) => Err(PhpException::default(format!("Timeout in remove_incoming_video : {}", e))),
-            }
+            Ok(removed)
         }
     }
 
-    #[php(change_case = "snake_case")]
-    #[php(defaults(timeout = 10u64))]
+    pub fn update_audio_ssrc_mappings(&self, mappings: &Zval) -> PhpResult<bool> {
+        unsafe {
+            let mut c_mappings: Vec<tgcalls::ntg_ssrc_mapping_struct> = Vec::new();
+
+            if let Some(arr) = mappings.array() {
+                for (_, val) in arr.iter() {
+                    let mapping = val.try_extract::<ClassRef<tgcalls::SsrcMapping>>()?;
+
+                    c_mappings.push(tgcalls::ntg_ssrc_mapping_struct {
+                        user_id: mapping.user_id,
+                        ssrc: mapping.ssrc as i32,
+                    });
+                }
+            }
+
+            check(tgcalls::ntg_update_audio_ssrc_mappings(
+                self.handle(),
+                self.peer_id,
+                if c_mappings.is_empty() { ptr::null() } else { c_mappings.as_ptr() },
+                c_mappings.len()
+            ), "ntg_update_audio_ssrc_mappings")?;
+
+            Ok(true)
+        }
+    }
+
+    pub fn init_conference(&self, user_id: i64, last_block: Option<Binary<u8>>) -> PhpResult<tgcalls::ConferenceJoinParams> {
+        unsafe {
+            let mut params = tgcalls::ntg_conference_join_params_struct {
+                payload: ptr::null_mut(),
+                public_key: ptr::null_mut(),
+                public_key_len: 0,
+                block: ptr::null_mut(),
+                block_len: 0,
+            };
+
+            let (block_ptr, block_len) = if let Some(ref bin) = last_block {
+                (tgcalls::bytes_pointer(bin), bin.len())
+            } else {
+                (ptr::null(), 0)
+            };
+
+            check(tgcalls::ntg_init_conference(
+                self.handle(),
+                self.peer_id,
+                user_id,
+                block_ptr,
+                block_len,
+                &mut params
+            ), "ntg_init_conference")?;
+
+            let result = tgcalls::ConferenceJoinParams {
+                payload: tgcalls::read_string(params.payload),
+                public_key: tgcalls::read_bytes(params.public_key, params.public_key_len),
+                block: tgcalls::read_bytes(params.block, params.block_len),
+            };
+
+            tgcalls::ntg_conference_join_params_free(&mut params);
+
+            Ok(result)
+        }
+    }
+
+    #[php(defaults(from_short_poll = false))]
+    pub fn apply_blocks(
+        &self,
+        subchain: i32,
+        next_offset: i32,
+        blocks: Vec<Binary<u8>>,
+        from_short_poll: bool
+    ) -> PhpResult<bool> {
+        unsafe {
+            let c_blocks: Vec<tgcalls::ntg_bytes_struct> = blocks.iter().map(|block| tgcalls::ntg_bytes_struct {
+                data: tgcalls::bytes_pointer(block) as *mut u8,
+                len: block.len(),
+            }).collect();
+
+            check(tgcalls::ntg_apply_blocks(
+                self.handle(),
+                self.peer_id,
+                subchain,
+                next_offset,
+                if c_blocks.is_empty() { ptr::null() } else { c_blocks.as_ptr() },
+                c_blocks.len(),
+                from_short_poll
+            ), "ntg_apply_blocks")?;
+
+            Ok(true)
+        }
+    }
+
+    pub fn finish_subchain_request(&self, subchain: i32) -> PhpResult<bool> {
+        unsafe {
+            check(tgcalls::ntg_finish_subchain_request(self.handle(), self.peer_id, subchain), "ntg_finish_subchain_request")?;
+
+            Ok(true)
+        }
+    }
+
     pub fn send_external_frame(
         &self,
         device: tgcalls::ntg_stream_device_enum,
-        mut frame: Binary<u8>,
-        frame_data: &tgcalls::ntg_frame_data_struct,
-        timeout: u64
+        frame: Binary<u8>,
+        frame_data: &tgcalls::FrameData
     ) -> PhpResult<bool> {
         unsafe {
-            let mut f = helper::NtgFuture::new();
+            let data = tgcalls::ntg_frame_data_struct {
+                absolute_capture_timestamp_ms: frame_data.absolute_capture_timestamp_ms,
+                rotation: tgcalls::rotation_from_degrees(frame_data.rotation),
+                width: frame_data.width,
+                height: frame_data.height,
+            };
 
-            let send_res = tgcalls::ntg_send_external_frame(
-                self.client_handle,
+            check(tgcalls::ntg_send_external_frame(
+                self.handle(),
                 self.peer_id,
-                device,
-                frame.as_mut_ptr(),
-                frame.len() as i32,
-                *frame_data,
-                f.as_async_struct()
-            );
+                device as c_int,
+                tgcalls::bytes_pointer(&frame),
+                frame.len(),
+                data
+            ), "ntg_send_external_frame")?;
 
-            if send_res != 0 {
-                return Err(PhpException::default(format!("ntg_send_external_frame failed with code : {}", send_res)));
-            }
-
-            match f.wait_timeout(Duration::from_secs(timeout)) {
-                Ok(0) => Ok(true),
-                Ok(code) => Err(PhpException::default(format!("Async send_external_frame failed with error code : {}", code))),
-                Err(e) => Err(PhpException::default(format!("Timeout in send_external_frame : {}", e))),
-            }
+            Ok(true)
         }
     }
 
-    #[php(change_case = "snake_case")]
-    #[php(defaults(timeout = 10u64))]
-    pub fn send_broadcast_timestamp(&self, timestamp: i64, timeout: u64) -> PhpResult<bool> {
+    pub fn send_broadcast_timestamp(&self, timestamp: i64) -> PhpResult<bool> {
         unsafe {
-            let mut f = helper::NtgFuture::new();
+            check(tgcalls::ntg_send_broadcast_timestamp(self.handle(), self.peer_id, timestamp), "ntg_send_broadcast_timestamp")?;
 
-            let send_res = tgcalls::ntg_send_broadcast_timestamp(
-                self.client_handle,
-                self.peer_id,
-                timestamp,
-                f.as_async_struct()
-            );
-
-            if send_res != 0 {
-                return Err(PhpException::default(format!("ntg_send_broadcast_timestamp failed with code : {}", send_res)));
-            }
-
-            match f.wait_timeout(Duration::from_secs(timeout)) {
-                Ok(0) => Ok(true),
-                Ok(code) => Err(PhpException::default(format!("Async send_broadcast_timestamp failed with error code : {}", code))),
-                Err(e) => Err(PhpException::default(format!("Timeout in send_broadcast_timestamp : {}", e))),
-            }
+            Ok(true)
         }
     }
 
-    #[php(change_case = "snake_case")]
-    #[php(defaults(timeout = 10u64))]
     pub fn send_broadcast_part(
         &self,
         segment_id: i64,
         part_id: i32,
-        status: tgcalls::ntg_media_segment_status_enum,
+        status: tgcalls::ntg_media_segment_part_status_enum,
         quality_update: bool,
-        frame: Binary<u8>,
-        timeout: u64
+        frame: Binary<u8>
     ) -> PhpResult<bool> {
         unsafe {
-            let mut f = helper::NtgFuture::new();
-
-            let res = tgcalls::ntg_send_broadcast_part(
-                self.client_handle,
+            check(tgcalls::ntg_send_broadcast_part(
+                self.handle(),
                 self.peer_id,
                 segment_id,
                 part_id,
-                status,
+                status as c_int,
                 quality_update,
-                frame.as_ptr(),
-                frame.len() as i32,
-                f.as_async_struct()
-            );
+                tgcalls::bytes_pointer(&frame),
+                frame.len()
+            ), "ntg_send_broadcast_part")?;
 
-            if res != 0 {
-                return Err(PhpException::default(format!("ntg_send_broadcast_part failed with code : {}", res)));
-            }
-
-            match f.wait_timeout(Duration::from_secs(timeout)) {
-                Ok(0) => Ok(true),
-                Ok(code) => Err(PhpException::default(format!("Async send_broadcast_part failed with error code : {}", code))),
-                Err(e) => Err(PhpException::default(format!("Timeout in send_broadcast_part : {}", e))),
-            }
+            Ok(true)
         }
     }
 
-    #[php(defaults(presentation = false,timeout = 10u64))]
-    pub fn stop(&self, presentation: bool, timeout: u64) -> PhpResult<bool> {
-        if presentation {
-            self.execute_async(self.peer_id, tgcalls::ntg_stop_presentation, timeout)
-        } else {
-            self.execute_async(self.peer_id, tgcalls::ntg_stop, timeout)
-        }
-    }
-
-    #[php(defaults(timeout = 10u64))]
-    pub fn pause(&self, timeout: u64) -> PhpResult<bool> {
-        self.execute_async(self.peer_id, tgcalls::ntg_pause, timeout)
-    }
-
-    #[php(defaults(timeout = 10u64))]
-    pub fn resume(&self, timeout: u64) -> PhpResult<bool> {
-        self.execute_async(self.peer_id, tgcalls::ntg_resume, timeout)
-    }
-
-    #[php(defaults(timeout = 10u64))]
-    pub fn mute(&self, timeout: u64) -> PhpResult<bool> {
-        self.execute_async(self.peer_id, tgcalls::ntg_mute, timeout)
-    }
-
-    #[php(defaults(timeout = 10u64))]
-    pub fn unmute(&self, timeout: u64) -> PhpResult<bool> {
-        self.execute_async(self.peer_id, tgcalls::ntg_unmute, timeout)
-    }
-
-    #[php(defaults(timeout = 10u64))]
-    pub fn cpu(&self, timeout: u64) -> PhpResult<f64> {
+    #[php(defaults(presentation = false))]
+    pub fn stop(&self, presentation: bool) -> PhpResult<bool> {
         unsafe {
-            let mut f = helper::NtgFuture::new();
+            if presentation {
+                check(tgcalls::ntg_stop_presentation(self.handle(), self.peer_id), "ntg_stop_presentation")?;
+            } else {
+                check(tgcalls::ntg_stop(self.handle(), self.peer_id), "ntg_stop")?;
+            }
 
+            Ok(true)
+        }
+    }
+
+    pub fn pause(&self) -> PhpResult<bool> {
+        self.toggle(tgcalls::ntg_pause, "ntg_pause")
+    }
+
+    pub fn resume(&self) -> PhpResult<bool> {
+        self.toggle(tgcalls::ntg_resume, "ntg_resume")
+    }
+
+    pub fn mute(&self) -> PhpResult<bool> {
+        self.toggle(tgcalls::ntg_mute, "ntg_mute")
+    }
+
+    pub fn unmute(&self) -> PhpResult<bool> {
+        self.toggle(tgcalls::ntg_unmute, "ntg_unmute")
+    }
+
+    pub fn cpu(&self) -> PhpResult<f64> {
+        unsafe {
             let mut cpu_val: f64 = 0.0;
 
-            let cpu_res = tgcalls::ntg_cpu_usage(
-                self.client_handle,
-                &mut cpu_val,
-                f.as_async_struct()
-            );
+            check(tgcalls::ntg_cpu_usage(self.handle(), &mut cpu_val), "ntg_cpu_usage")?;
 
-            if cpu_res != 0 {
-                return Err(PhpException::default(format!("ntg_cpu_usage failed with code : {}", cpu_res)));
-            }
-
-            match f.wait_timeout(std::time::Duration::from_secs(timeout)) {
-                Ok(0) => Ok(cpu_val),
-                Ok(code) => Err(PhpException::default(format!("Async cpu_usage failed with error code : {}", code))),
-                Err(e) => Err(PhpException::default(format!("Timeout in cpu_usage : {}", e))),
-            }
+            Ok(cpu_val)
         }
     }
 
-    #[php(change_case = "snake_case")]
-    #[php(defaults(timeout = 10u64))]
-    pub fn connection_mode(&self, timeout: u64) -> PhpResult<tgcalls::ntg_connection_mode_enum> {
+    pub fn connection_mode(&self) -> PhpResult<tgcalls::ntg_connection_mode_enum> {
         unsafe {
-            let mut f = helper::NtgFuture::new();
+            let mut out_mode: c_int = 0;
 
-            let mut out_mode = tgcalls::ntg_connection_mode_enum::NTG_CONNECTION_MODE_NONE;
+            check(tgcalls::ntg_get_connection_mode(self.handle(), self.peer_id, &mut out_mode), "ntg_get_connection_mode")?;
 
-            let mode_res = tgcalls::ntg_get_connection_mode(
-                self.client_handle,
-                self.peer_id,
-                &mut out_mode,
-                f.as_async_struct()
-            );
-
-            if mode_res != 0 {
-                return Err(PhpException::default(format!("ntg_get_connection_mode failed with code : {}", mode_res)));
-            }
-
-            match f.wait_timeout(Duration::from_secs(timeout)) {
-                Ok(0) => Ok(out_mode),
-                Ok(code) => Err(PhpException::default(format!("Async get_connection_mode failed with error code : {}", code))),
-                Err(e) => Err(PhpException::default(format!("Timeout in get_connection_mode : {}", e))),
-            }
+            tgcalls::ntg_connection_mode_enum::from_raw(out_mode).ok_or_else(|| PhpException::from_message(format!("Unknown connection mode : {}", out_mode)))
         }
     }
 
-    #[php(defaults(timeout = 10u64))]
-    pub fn calls(&self, timeout: u64) -> PhpResult<Vec<tgcalls::ntg_call_info_struct>> {
+    pub fn call_type(&self) -> PhpResult<tgcalls::ntg_call_type_enum> {
         unsafe {
-            let mut f = helper::NtgFuture::new();
+            let mut out_type: c_int = 0;
 
-            let mut out_buffer: *mut tgcalls::ntg_call_info_struct = std::ptr::null_mut();
+            check(tgcalls::ntg_get_call_type(self.handle(), self.peer_id, &mut out_type), "ntg_get_call_type")?;
 
-            let mut out_size: i32 = 0;
-
-            let calls_res = tgcalls::ntg_calls(
-                self.client_handle,
-                &mut out_buffer,
-                &mut out_size,
-                f.as_async_struct()
-            );
-
-            if calls_res != 0 {
-                return Err(PhpException::default(format!("ntg_calls failed with code : {}", calls_res)));
-            }
-
-            match f.wait_timeout(Duration::from_secs(timeout)) {
-                Ok(0) => {
-                    if !out_buffer.is_null() && out_size > 0 {
-                        let slice = std::slice::from_raw_parts(out_buffer, out_size as usize);
-                        Ok(slice.to_vec())
-                    } else {
-                        Ok(Vec::new())
-                    }
-                },
-                Ok(code) => Err(PhpException::default(format!("Async get_calls failed with error code : {}", code))),
-                Err(e) => Err(PhpException::default(format!("Timeout in get_calls : {}", e))),
-            }
+            tgcalls::ntg_call_type_enum::from_raw(out_type).ok_or_else(|| PhpException::from_message(format!("Unknown call type : {}", out_type)))
         }
     }
 
-    #[php(defaults(timeout = 10u64))]
-    pub fn time(&self, stream_mode: tgcalls::ntg_stream_mode_enum, timeout: u64) -> PhpResult<i64> {
+    pub fn emojis_fingerprint(&self) -> PhpResult<String> {
         unsafe {
-            let mut f = helper::NtgFuture::new();
+            let mut out_buffer: *mut c_char = ptr::null_mut();
 
-            let mut out_time: i64 = 0;
+            check(tgcalls::ntg_get_emojis_fingerprint(self.handle(), self.peer_id, &mut out_buffer), "ntg_get_emojis_fingerprint")?;
 
-            let time_res = tgcalls::ntg_time(
-                self.client_handle,
-                self.peer_id,
-                stream_mode,
-                &mut out_time,
-                f.as_async_struct()
-            );
-
-            if time_res != 0 {
-                return Err(PhpException::default(format!("ntg_time failed with code : {}", time_res)));
-            }
-
-            match f.wait_timeout(Duration::from_secs(timeout)) {
-                Ok(0) => Ok(out_time),
-                Ok(code) => Err(PhpException::default(format!("Async get_time failed with error code : {}", code))),
-                Err(e) => Err(PhpException::default(format!("Timeout in get_time : {}", e))),
-            }
+            Ok(Self::take_string(out_buffer))
         }
     }
 
-    #[php(defaults(timeout = 10u64))]
-    pub fn state(&self, timeout: u64) -> PhpResult<tgcalls::ntg_media_state_struct> {
+    pub fn calls(&self) -> PhpResult<Vec<tgcalls::CallInfo>> {
         unsafe {
-            let mut state = tgcalls::ntg_media_state_struct { 
+            let mut out_buffer: *mut tgcalls::ntg_call_info_entry_struct = ptr::null_mut();
+
+            let mut out_size: size_t = 0;
+
+            check(tgcalls::ntg_calls(self.handle(), &mut out_buffer, &mut out_size), "ntg_calls")?;
+
+            let mut calls = Vec::new();
+
+            if !out_buffer.is_null() {
+                for entry in std::slice::from_raw_parts(out_buffer, out_size) {
+                    let idling = tgcalls::ntg_stream_status_enum::NTG_STREAM_STATUS_IDLING;
+
+                    calls.push(tgcalls::CallInfo {
+                        chat_id: entry.key,
+                        capture: tgcalls::ntg_stream_status_enum::from_raw(entry.value.capture).unwrap_or(idling),
+                        playback: tgcalls::ntg_stream_status_enum::from_raw(entry.value.playback).unwrap_or(idling),
+                    });
+                }
+
+                tgcalls::ntg_call_info_entry_free(out_buffer, out_size);
+            }
+
+            Ok(calls)
+        }
+    }
+
+    pub fn time(&self, stream_mode: tgcalls::ntg_stream_mode_enum) -> PhpResult<i64> {
+        unsafe {
+            let mut out_time: u64 = 0;
+
+            check(tgcalls::ntg_time(self.handle(), self.peer_id, stream_mode as c_int, &mut out_time), "ntg_time")?;
+
+            Ok(out_time as i64)
+        }
+    }
+
+    pub fn state(&self) -> PhpResult<tgcalls::MediaState> {
+        unsafe {
+            let mut state = tgcalls::ntg_media_state_struct {
                 muted: false,
                 video_paused: false,
                 video_stopped: false,
                 presentation_paused: false,
+                presentation_stopped: false,
             };
 
-            let mut f = helper::NtgFuture::new();
+            check(tgcalls::ntg_get_state(self.handle(), self.peer_id, &mut state), "ntg_get_state")?;
 
-            let res = tgcalls::ntg_get_state(
-                self.client_handle,
-                self.peer_id,
-                &mut state,
-                f.as_async_struct()
-            );
-
-            if res != 0 {
-                return Err(PhpException::default(format!("C call failed with code : {}", res)));
-            }
-
-            match f.wait_timeout(std::time::Duration::from_secs(timeout)) {
-                Ok(0) => Ok(state),
-                Ok(code) => return Err(PhpException::default(format!("Async error : {}", code))),
-                Err(e) => return Err(PhpException::default(format!("Timeout : {}", e))),
-            }
+            Ok(tgcalls::MediaState {
+                muted: state.muted,
+                video_paused: state.video_paused,
+                video_stopped: state.video_stopped,
+                presentation_paused: state.presentation_paused,
+                presentation_stopped: state.presentation_stopped,
+            })
         }
     }
 }
 
 #[php_class]
 pub struct TgcallsEvents {
-    client: TgcallsClient,
+    instance: Arc<Instance>,
     php_socket: UnixStream,
-    rust_socket: tokio::sync::mpsc::UnboundedSender<helper::NtgEvent>,
-}
-
-#[php_impl]
-impl TgcallsEvents {
-
-    pub fn __construct(client: &TgcallsClient) -> Self {
-        let _guard = RUNTIME.enter();
-
-        let (rust_os_sock, php_os_sock) = UnixStream::pair().unwrap();
-
-        rust_os_sock.set_nonblocking(true).unwrap();
-        php_os_sock.set_nonblocking(true).unwrap();
-
-        let rust_sock = tokio::net::UnixStream::from_std(rust_os_sock).unwrap();
-
-        let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<helper::NtgEvent>();
-
-        Self::spawn_event_worker(rust_sock, rx);
-
-        Self {
-            client: client.clone(),
-            php_socket: php_os_sock,
-            rust_socket: tx,
-        }
-    }
-
-    #[php(change_case = "snake_case")]
-    pub fn enable_stream_updates(&self) -> i32 {
-        unsafe {
-            tgcalls::ntg_on_stream_end(
-                self.client.client_handle,
-                Some(helper::proxy_on_stream),
-                Box::into_raw(Box::new(self.rust_socket.clone())) as *mut c_void
-            )
-        }
-    }
-
-    #[php(change_case = "snake_case")]
-    pub fn enable_upgrade_updates(&self) -> i32 {
-        unsafe {
-            tgcalls::ntg_on_upgrade(
-                self.client.client_handle,
-                Some(helper::proxy_on_upgrade),
-                Box::into_raw(Box::new(self.rust_socket.clone())) as *mut c_void
-            )
-        }
-    }
-
-    #[php(change_case = "snake_case")]
-    pub fn enable_connection_updates(&self) -> i32 {
-        unsafe {
-            tgcalls::ntg_on_connection_change(
-                self.client.client_handle,
-                Some(helper::proxy_on_connection),
-                Box::into_raw(Box::new(self.rust_socket.clone())) as *mut c_void
-            )
-        }
-    }
-
-    #[php(change_case = "snake_case")]
-    pub fn enable_signaling_updates(&self) -> i32 {
-        unsafe {
-            tgcalls::ntg_on_signaling_data(
-                self.client.client_handle,
-                Some(helper::proxy_on_signaling_data),
-                Box::into_raw(Box::new(self.rust_socket.clone())) as *mut c_void
-            )
-        }
-    }
-
-    #[php(change_case = "snake_case")]
-    pub fn enable_frame_updates(&self) -> i32 {
-        unsafe {
-            tgcalls::ntg_on_frames(
-                self.client.client_handle,
-                Some(helper::proxy_on_frame),
-                Box::into_raw(Box::new(self.rust_socket.clone())) as *mut c_void
-            )
-        }
-    }
-
-    #[php(change_case = "snake_case")]
-    pub fn enable_remote_source_updates(&self) -> i32 {
-        unsafe {
-            tgcalls::ntg_on_remote_source_change(
-                self.client.client_handle,
-                Some(helper::proxy_on_remote_source),
-                Box::into_raw(Box::new(self.rust_socket.clone())) as *mut c_void
-            )
-        }
-    }
-
-    #[php(change_case = "snake_case")]
-    pub fn enable_broadcast_timestamp_updates(&self) -> i32 {
-        unsafe {
-            tgcalls::ntg_on_request_broadcast_timestamp(
-                self.client.client_handle,
-                Some(helper::proxy_on_broadcast_timestamp),
-                Box::into_raw(Box::new(self.rust_socket.clone())) as *mut c_void
-            )
-        }
-    }
-
-    #[php(change_case = "snake_case")]
-    pub fn enable_broadcast_part_updates(&self) -> i32 {
-        unsafe {
-            tgcalls::ntg_on_request_broadcast_part(
-                self.client.client_handle,
-                Some(helper::proxy_on_broadcast_part),
-                Box::into_raw(Box::new(self.rust_socket.clone())) as *mut c_void
-            )
-        }
-    }
-
-    #[php(change_case = "snake_case")]
-    pub fn get_fd(&self) -> i32 {
-        self.php_socket.as_raw_fd()
-    }
+    sender: Arc<helper::EventSender>,
 }
 
 impl TgcallsEvents {
-    fn spawn_event_worker(mut socket: tokio::net::UnixStream, mut rx: tokio::sync::mpsc::UnboundedReceiver<helper::NtgEvent>) {
+    fn handle(&self) -> *mut tgcalls::ntg_instance_struct {
+        self.instance.handle
+    }
+
+    fn user_data(&self) -> *mut c_void {
+        Arc::as_ptr(&self.sender) as *mut c_void
+    }
+
+    fn spawn_event_worker(mut socket: tokio::net::UnixStream, mut rx: tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>) {
         RUNTIME.spawn(async move {
-            while let Some(event) = rx.recv().await {
-                let packet = Self::encode_packet(event);
-                if let Err(e) = socket.write_all(&packet).await {
-                    eprintln!("Socket Error : {}", e);
+            while let Some(packet) = rx.recv().await {
+                if socket.write_all(&packet).await.is_err() {
                     break;
                 }
             }
         });
     }
+}
 
-    fn encode_packet(event: helper::NtgEvent) -> Vec<u8> {
-        match event {
-            // ID 1 : Stream //
-            helper::NtgEvent::Stream(s) => {
-                let mut p = Vec::with_capacity(1 + 8 + 4 + 4);
-                p.push(1);
-                p.extend_from_slice(&s.chat_id.to_le_bytes());
-                p.extend_from_slice(&(s.stream_type as i32).to_le_bytes());
-                p.extend_from_slice(&(s.device as i32).to_le_bytes());
-                p
-            }
+#[php_impl]
+#[php(change_method_case = "snake_case")]
+impl TgcallsEvents {
 
-            // ID 2 : Upgrade //
-            helper::NtgEvent::Upgrade(u) => {
-                let mut p = Vec::with_capacity(1 + 8 + 4);
-                p.push(2);
-                p.extend_from_slice(&u.chat_id.to_le_bytes());
-                p.push(if u.media_state.muted { 1 } else { 0 });
-                p.push(if u.media_state.video_paused { 1 } else { 0 });
-                p.push(if u.media_state.video_stopped { 1 } else { 0 });
-                p.push(if u.media_state.presentation_paused { 1 } else { 0 });
-                p
-            }
+    pub fn __construct(client: &TgcallsClient) -> PhpResult<Self> {
+        let _guard = RUNTIME.enter();
 
-            // ID 3 : Connection //
-            helper::NtgEvent::Connection(c) => {
-                let mut p = Vec::with_capacity(1 + 8 + 8);
-                p.push(3);
-                p.extend_from_slice(&c.chat_id.to_le_bytes());
-                p.extend_from_slice(&(c.network_info.kind as i32).to_le_bytes());
-                p.extend_from_slice(&(c.network_info.state as i32).to_le_bytes());
-                p
-            }
+        let (rust_os_sock, php_os_sock) = UnixStream::pair().map_err(|e| PhpException::from_message(e.to_string()))?;
 
-            // ID 4 : Signaling //
-            helper::NtgEvent::Signaling(sig) => {
-                let mut p = Vec::with_capacity(1 + 8 + 4 + sig.data.len());
-                p.push(4);
-                p.extend_from_slice(&sig.chat_id.to_le_bytes());
-                p.extend_from_slice(&(sig.data.len() as u32).to_le_bytes());
-                p.extend_from_slice(&sig.data);
-                p
-            }
+        rust_os_sock.set_nonblocking(true).map_err(|e| PhpException::from_message(e.to_string()))?;
+        php_os_sock.set_nonblocking(true).map_err(|e| PhpException::from_message(e.to_string()))?;
 
-            // ID 5 : Frame //
-            helper::NtgEvent::Frame(f) => {
-                let frame_data = unsafe { std::slice::from_raw_parts(f.frame.data, f.frame.size_data as usize).to_vec() };
-                let mut p = Vec::with_capacity(1 + 8 + 42 + frame_data.len());
-                p.push(5);
-                p.extend_from_slice(&f.chat_id.to_le_bytes());
-                p.extend_from_slice(&(f.stream_mode as i32).to_le_bytes());
-                p.extend_from_slice(&(f.device as i32).to_le_bytes());
-                // Serializing ntg_frame_struct fields //
-                p.extend_from_slice(&f.frame.ssrc.to_le_bytes());
-                p.extend_from_slice(&(frame_data.len() as u32).to_le_bytes());
-                p.extend_from_slice(&frame_data);
-                // Serializing ntg_frame_data_struct fields //
-                p.extend_from_slice(&f.frame.frame_data.absolute_capture_timestamp_ms.to_le_bytes());
-                p.extend_from_slice(&f.frame.frame_data.width.to_le_bytes());
-                p.extend_from_slice(&f.frame.frame_data.height.to_le_bytes());
-                p.extend_from_slice(&f.frame.frame_data.rotation.to_le_bytes());
-                p.extend_from_slice(&f.frame_count.to_le_bytes());
-                p
-            }
+        let rust_sock = tokio::net::UnixStream::from_std(rust_os_sock).map_err(|e| PhpException::from_message(e.to_string()))?;
 
-            // ID 6 : RemoteSource //
-            helper::NtgEvent::RemoteSource(r) => {
-                let mut p = Vec::with_capacity(1 + 8 + 4 + 4 + 4);
-                p.push(6);
-                p.extend_from_slice(&r.chat_id.to_le_bytes());
-                p.extend_from_slice(&(r.remote_source.ssrc as u32).to_le_bytes());
-                p.extend_from_slice(&(r.remote_source.state as i32).to_le_bytes());
-                p.extend_from_slice(&(r.remote_source.device as i32).to_le_bytes());
-                p
-            }
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
 
-            // ID 7 : BroadcastTimestamp //
-            helper::NtgEvent::BroadcastTimestamp(bt) => {
-                let mut p = Vec::with_capacity(1 + 8);
-                p.push(7);
-                p.extend_from_slice(&bt.chat_id.to_le_bytes());
-                p
-            }
+        Self::spawn_event_worker(rust_sock, rx);
 
-            // ID 8 : BroadcastPart //
-            helper::NtgEvent::BroadcastPart(bp) => {
-                let mut p = Vec::with_capacity(1 + 8 + 33);
-                p.push(8);
-                p.extend_from_slice(&bp.chat_id.to_le_bytes());
-                p.extend_from_slice(&bp.request.segment_id.to_le_bytes());
-                p.extend_from_slice(&bp.request.part_id.to_le_bytes());
-                p.extend_from_slice(&bp.request.limit.to_le_bytes());
-                p.extend_from_slice(&bp.request.timestamp.to_le_bytes());
-                p.push(if bp.request.quality_update { 1 } else { 0 });
-                p.extend_from_slice(&bp.request.channel_id.to_le_bytes());
-                p.extend_from_slice(&(bp.request.quality as i32).to_le_bytes());
-                p
-            }
+        let sender = Arc::new(tx);
+
+        client.instance.senders.lock().unwrap().push(sender.clone());
+
+        Ok(Self {
+            instance: client.instance.clone(),
+            php_socket: php_os_sock,
+            sender,
+        })
+    }
+
+    pub fn enable_stream_updates(&self) -> i32 {
+        unsafe {
+            tgcalls::ntg_on_stream_end_callback(self.handle(), Some(helper::proxy_on_stream), self.user_data())
         }
+    }
+
+    pub fn enable_upgrade_updates(&self) -> i32 {
+        unsafe {
+            tgcalls::ntg_on_upgrade_callback(self.handle(), Some(helper::proxy_on_upgrade), self.user_data())
+        }
+    }
+
+    pub fn enable_connection_updates(&self) -> i32 {
+        unsafe {
+            tgcalls::ntg_on_connection_change_callback(self.handle(), Some(helper::proxy_on_connection), self.user_data())
+        }
+    }
+
+    pub fn enable_signaling_updates(&self) -> i32 {
+        unsafe {
+            tgcalls::ntg_on_signaling_data_callback(self.handle(), Some(helper::proxy_on_signaling_data), self.user_data())
+        }
+    }
+
+    pub fn enable_frame_updates(&self) -> i32 {
+        unsafe {
+            tgcalls::ntg_on_frames_callback(self.handle(), Some(helper::proxy_on_frame), self.user_data())
+        }
+    }
+
+    pub fn enable_remote_source_updates(&self) -> i32 {
+        unsafe {
+            tgcalls::ntg_on_remote_source_change_callback(self.handle(), Some(helper::proxy_on_remote_source), self.user_data())
+        }
+    }
+
+    pub fn enable_broadcast_timestamp_updates(&self) -> i32 {
+        unsafe {
+            tgcalls::ntg_on_request_broadcast_timestamp_callback(self.handle(), Some(helper::proxy_on_broadcast_timestamp), self.user_data())
+        }
+    }
+
+    pub fn enable_broadcast_part_updates(&self) -> i32 {
+        unsafe {
+            tgcalls::ntg_on_request_broadcast_part_callback(self.handle(), Some(helper::proxy_on_broadcast_part), self.user_data())
+        }
+    }
+
+    pub fn enable_emojis_updates(&self) -> i32 {
+        unsafe {
+            tgcalls::ntg_on_update_emojis_callback(self.handle(), Some(helper::proxy_on_emojis), self.user_data())
+        }
+    }
+
+    pub fn enable_participants_updates(&self) -> i32 {
+        unsafe {
+            tgcalls::ntg_on_request_participants_callback(self.handle(), Some(helper::proxy_on_participants), self.user_data())
+        }
+    }
+
+    pub fn enable_outbound_block_updates(&self) -> i32 {
+        unsafe {
+            tgcalls::ntg_on_outbound_block_callback(self.handle(), Some(helper::proxy_on_outbound_block), self.user_data())
+        }
+    }
+
+    pub fn enable_subchain_request_updates(&self) -> i32 {
+        unsafe {
+            tgcalls::ntg_on_subchain_request_callback(self.handle(), Some(helper::proxy_on_subchain_request), self.user_data())
+        }
+    }
+
+    pub fn get_fd(&self) -> i32 {
+        self.php_socket.as_raw_fd()
     }
 }
 
@@ -1181,27 +1046,30 @@ pub fn get_module(module: ModuleBuilder) -> ModuleBuilder {
         .function(wrap_function!(tgcalls_get_media_devices))
         .function(wrap_function!(tgcalls_enable_glib_loop))
         .function(wrap_function!(tgcalls_set_log_level))
+        .function(wrap_function!(tgcalls_ping))
         .class::<TgcallsClient>()
         .class::<TgcallsEvents>()
-        .class::<tgcalls::ntg_network_info_struct>()
-        .class::<tgcalls::ntg_audio_description_struct>()
-        .class::<tgcalls::ntg_video_description_struct>()
-        .class::<tgcalls::ntg_media_description_struct>()
-        .class::<tgcalls::ntg_call_info_struct>()
-        .class::<tgcalls::ntg_media_state_struct>()
-        .class::<tgcalls::ntg_rtc_server_struct>()
-        .class::<tgcalls::ntg_protocol_struct>()
-        .class::<tgcalls::ntg_dh_config_struct>()
-        .class::<tgcalls::ntg_frame_data_struct>()
-        .class::<tgcalls::ntg_remote_source_struct>()
-        .class::<tgcalls::ntg_ssrc_group_struct>()
-        .class::<tgcalls::ntg_device_info_struct>()
-        .class::<tgcalls::ntg_media_devices_struct>()
-        .class::<tgcalls::ntg_frame_struct>()
-        .class::<tgcalls::ntg_segment_part_request_struct>()
-        .class::<tgcalls::ntg_auth_params_struct>()
-        .class::<tgcalls::ntg_log_message_struct>()
-        .enumeration::<tgcalls::ntg_error_code_enum>()
+        .class::<tgcalls::NetworkInfo>()
+        .class::<tgcalls::AudioDescription>()
+        .class::<tgcalls::VideoDescription>()
+        .class::<tgcalls::MediaDescription>()
+        .class::<tgcalls::CallInfo>()
+        .class::<tgcalls::MediaState>()
+        .class::<tgcalls::RtcServer>()
+        .class::<tgcalls::Protocol>()
+        .class::<tgcalls::DhConfig>()
+        .class::<tgcalls::FrameData>()
+        .class::<tgcalls::RemoteSource>()
+        .class::<tgcalls::SsrcGroup>()
+        .class::<tgcalls::SsrcMapping>()
+        .class::<tgcalls::DeviceInfo>()
+        .class::<tgcalls::MediaDevices>()
+        .class::<tgcalls::Frame>()
+        .class::<tgcalls::SegmentPartRequest>()
+        .class::<tgcalls::AuthParams>()
+        .class::<tgcalls::ConferenceJoinParams>()
+        .class::<tgcalls::LogMessage>()
+        .enumeration::<tgcalls::ntg_result_enum>()
         .enumeration::<tgcalls::ntg_media_source_enum>()
         .enumeration::<tgcalls::ntg_stream_device_enum>()
         .enumeration::<tgcalls::ntg_stream_mode_enum>()
@@ -1209,8 +1077,9 @@ pub fn get_module(module: ModuleBuilder) -> ModuleBuilder {
         .enumeration::<tgcalls::ntg_stream_status_enum>()
         .enumeration::<tgcalls::ntg_connection_state_enum>()
         .enumeration::<tgcalls::ntg_connection_kind_enum>()
+        .enumeration::<tgcalls::ntg_call_type_enum>()
         .enumeration::<tgcalls::ntg_media_segment_quality_enum>()
-        .enumeration::<tgcalls::ntg_media_segment_status_enum>()
+        .enumeration::<tgcalls::ntg_media_segment_part_status_enum>()
         .enumeration::<tgcalls::ntg_connection_mode_enum>()
         .enumeration::<tgcalls::ntg_log_level_enum>()
         .enumeration::<tgcalls::ntg_log_source_enum>()
