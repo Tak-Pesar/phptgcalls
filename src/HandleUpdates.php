@@ -42,38 +42,37 @@ final class HandleUpdates {
 				$user_id = $update->phone_call->admin_id;
 				if($user_id === $this->driver->chat_id):
 					$inputPhoneCall = $this->driver->client->inputPhoneCall(id : $update->phone_call->id,access_hash : $update->phone_call->access_hash);
+					$this->calls[$user_id] = $inputPhoneCall;
 					$g_b = $this->driver->init_exchange(g_a_hash : $update->phone_call->g_a_hash);
 					$this->driver->client->phone->acceptCall(peer : $inputPhoneCall,g_b : $g_b,protocol : $this->driver->get_protocol());
-					$this->calls[$user_id] = $inputPhoneCall;
 				endif;
 				break;
 			case 'phoneCallAccepted':
 				$user_id = $update->phone_call->participant_id;
 				if($user_id === $this->driver->chat_id):
 					$inputPhoneCall = $this->driver->client->inputPhoneCall(id : $update->phone_call->id,access_hash : $update->phone_call->access_hash);
+					$this->calls[$user_id] = $inputPhoneCall;
 					$auth_params = $this->driver->tgcalls->exchange_keys(g_a_or_b : $update->phone_call->g_b,fingerprint : null);
 					$phone = $this->driver->client->phone->confirmCall(peer : $inputPhoneCall,g_a : $auth_params->g_a_or_b,key_fingerprint : $auth_params->key_fingerprint,protocol : $this->driver->get_protocol());
 					$servers = parse_connections($phone->phone_call);
-					$this->driver->tgcalls->connect_peer(servers : $servers,protocol_versions : $phone->phone_call->protocol->library_versions,p2p_allowed : $phone->phone_call->p2p_allowed);
-					$this->calls[$user_id] = $inputPhoneCall;
+					$this->driver->tgcalls->connect_peer(servers : $servers,protocol_versions : $phone->phone_call->protocol->library_versions,p2p_allowed : boolval($phone->phone_call->p2p_allowed),custom_parameters : $phone->phone_call->custom_parameters?->data);
 				endif;
 				break;
 			case 'phoneCall':
 				$user_id = $update->phone_call->admin_id;
 				if($user_id === $this->driver->chat_id):
 					$inputPhoneCall = $this->driver->client->inputPhoneCall(id : $update->phone_call->id,access_hash : $update->phone_call->access_hash);
+					$this->calls[$user_id] = $inputPhoneCall;
 					$this->driver->tgcalls->exchange_keys(g_a_or_b : $update->phone_call->g_a_or_b,fingerprint : $update->phone_call->key_fingerprint);
 					$servers = parse_connections($update->phone_call);
-					$this->driver->tgcalls->connect_peer(servers : $servers,protocol_versions : $update->phone_call->protocol->library_versions,p2p_allowed : $update->phone_call->p2p_allowed);
-					$this->calls[$user_id] = $inputPhoneCall;
+					$this->driver->tgcalls->connect_peer(servers : $servers,protocol_versions : $update->phone_call->protocol->library_versions,p2p_allowed : boolval($update->phone_call->p2p_allowed),custom_parameters : $update->phone_call->custom_parameters?->data);
 				endif;
 				break;
 			case 'phoneCallDiscarded':
 				$user_id = $this->getInfo($update->phone_call->id);
 				if($user_id === $this->driver->chat_id):
-					$this->driver->tgcalls->stop();
+					$this->stop();
 				endif;
-				unset($this->calls[$user_id]);
 				break;
 			default:
 				break;
@@ -98,8 +97,7 @@ final class HandleUpdates {
 				case ConnectionState::FAILED:
 				case ConnectionState::CLOSED:
 					Logging::log('Handle Updates','Connection FAILED / CLOSED',E_ERROR);
-					unset($this->calls[$event->chat_id]);
-					$this->driver->tgcalls->stop();
+					$this->stop();
 					break;
 			endswitch;
 		endif;
@@ -112,52 +110,70 @@ final class HandleUpdates {
 	private function eventBroadcastTimestamp(object $event) : void {
 		if($event->chat_id === $this->driver->chat_id and array_key_exists($this->driver->chat_id,$this->calls)):
 			$groupCallStream = $this->driver->client->phone->getGroupCallStreamChannels(call : $this->calls[$event->chat_id]);
-			$last_timestamp = reset($groupCallStream->channels)->last_timestamp_ms;
-			$this->driver->tgcalls->send_broadcast_timestamp($last_timestamp);
+			$channel = reset($groupCallStream->channels);
+			if(is_object($channel)):
+				$this->driver->tgcalls->send_broadcast_timestamp($channel->last_timestamp_ms);
+			endif;
 		endif;
 	}
 	private function eventBroadcastPart(object $event) : void {
 		if($event->chat_id === $this->driver->chat_id and array_key_exists($this->driver->chat_id,$this->calls)):
+			$frame = strval(null);
+			$status = MediaSegmentStatus::NOT_READY;
+			$call = $this->calls[$event->chat_id];
 			try {
-				$frame = strval(null);
 				$location = $this->driver->client->inputGroupCallStream(
-					call : $this->calls[$event->chat_id],
+					call : $call,
 					time_ms : $event->timestamp,
-					video_channel : $event->channel_id,
-					video_quality : match($event->quality){
+					video_channel : $event->channel_id > 0 ? $event->channel_id : null,
+					video_quality : $event->channel_id > 0 ? match($event->quality){
 						MediaSegmentQuality::THUMBNAIL => 0,
 						MediaSegmentQuality::MEDIUM => 1,
 						MediaSegmentQuality::FULL => 2,
 						default => 0
-					},
+					} : null,
 					scale : 0
 				);
-				$status = MediaSegmentStatus::SUCCESS;
 				$file = $this->driver->client->upload->getFile(location : $location,offset : 0,limit : $event->limit,timeout : 60);
 				$frame = $file->bytes;
+				$status = MediaSegmentStatus::SUCCESS;
 			} catch(RpcError $error){
-				if($error->getCode() == 420):
-					if($error->getValue() === 0):
-						$status = MediaSegmentStatus::RESYNC_NEEDED;
-					else:
-						$status = MediaSegmentStatus::NOT_READY;
-					endif;
+				if($error->getCode() == 420 and $error->getValue() === 0):
+					$status = MediaSegmentStatus::RESYNC_NEEDED;
 				endif;
+			} catch(\Throwable $error){
+				Logging::log('Handle Updates',$error->getMessage(),E_WARNING);
 			}
-			$this->driver->tgcalls->send_broadcast_part($event->segment_id,$event->part_id,$status,$event->quality_update,$frame);
+			if(array_key_exists($event->chat_id,$this->calls)):
+				$this->driver->tgcalls->send_broadcast_part($event->segment_id,$event->part_id,$status,$event->quality_update,$frame);
+			endif;
 		endif;
 	}
-	public function getInfo(int $phone_call_id) : int {
+	public function getInfo(int $phone_call_id) : ? int {
 		foreach($this->calls as $user_id => $phoneCall):
 			if($phone_call_id === $phoneCall->id):
 				return $user_id;
 			endif;
 		endforeach;
-		throw new \Error('Phone call id '.$phone_call_id.' not found');
+		return null;
 	}
-	public function __destruct(){
+	public function stop() : void {
+		$this->close();
+		try {
+			$this->driver->tgcalls->stop();
+		} catch(\Throwable $error){
+			Logging::log('Handle Updates',$error->getMessage(),E_WARNING);
+		} finally {
+			$this->driver->close();
+		}
+	}
+	public function close() : void {
+		$this->calls = array();
 		$this->driver->client->removeHandler($this->handlePhoneCall(...),strval('phoneCall'.spl_object_hash($this->driver)));
 		$this->driver->client->removeHandler($this->handleSignalingData(...),strval('signalingData'.spl_object_hash($this->driver)));
+	}
+	public function __destruct(){
+		$this->close();
 	}
 }
 

@@ -13,6 +13,10 @@ enum Event : string {
 	case RemoteSource = 'remote_source';
 	case BroadcastTimestamp = 'broadcast_timestamp';
 	case BroadcastPart = 'broadcast_part';
+	case Emojis = 'emojis';
+	case Participants = 'participants';
+	case OutboundBlock = 'outbound_block';
+	case SubchainRequest = 'subchain_request';
 }
 
 ?>

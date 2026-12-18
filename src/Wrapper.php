@@ -4,10 +4,6 @@ declare(strict_types = 1);
 
 namespace Tak\Tgcalls;
 
-use Tak\Liveproto\Network\Client;
-
-use Tak\Liveproto\Utils\Binary;
-
 use Tak\Asyncio\Loop;
 
 use TgcallsClient;
@@ -19,7 +15,8 @@ use Closure;
 use Stringable;
 
 abstract class Wrapper implements Stringable {
-	private Closure $cancel;
+	private ? Closure $cancel = null;
+	private string $buffer = '';
 	private int $fd;
 
 	abstract protected function emit(Event $event,? object $struct = null) : void;
@@ -48,31 +45,68 @@ abstract class Wrapper implements Stringable {
 		@stream_set_blocking($stream,false);
 		return Loop::onReadable($stream,function(string $watcher,mixed $stream) : void {
 			$bytes = stream_get_contents($stream);
-			if($bytes and strlen($bytes) > 8):
-				$reader = new Binary();
-				$reader->write($bytes);
-				do {
-					$update = match($reader->readByte()){
-						1 => new Parsers\Stream($reader),
-						2 => new Parsers\Upgrade($reader),
-						3 => new Parsers\Connection($reader),
-						4 => new Parsers\Signaling($reader),
-						5 => new Parsers\Frame($reader),
-						6 => new Parsers\RemoteSource($reader),
-						7 => new Parsers\BroadcastTimestamp($reader),
-						8 => new Parsers\BroadcastPart($reader),
-						default => Loop::cancel($watcher)
-					};
-					$this->emit($update::TYPE,$update);
-				} while($reader->tellLength() - $reader->tellPosition() > 8);
+			if(is_string($bytes) and strlen($bytes) > 0):
+				$this->buffer .= $bytes;
+				$this->parse();
+			elseif(is_resource($stream) === false or feof($stream)):
+				$this->close();
 			endif;
 		});
+	}
+	private function parse() : void {
+		$offset = 0;
+		$available = strlen($this->buffer);
+		try {
+			while($available - $offset >= 4):
+				$length = unpack('V',$this->buffer,$offset)[1];
+				if($available - $offset - 4 < $length):
+					break;
+				endif;
+				$position = $offset + 4;
+				$offset = $position + $length;
+				if($length < 9):
+					continue;
+				endif;
+				try {
+					$update = match(ord($this->buffer[$position])){
+						1 => new Parsers\Stream($this->buffer,$position + 1),
+						2 => new Parsers\Upgrade($this->buffer,$position + 1),
+						3 => new Parsers\Connection($this->buffer,$position + 1),
+						4 => new Parsers\Signaling($this->buffer,$position + 1),
+						5 => new Parsers\Frame($this->buffer,$position + 1),
+						6 => new Parsers\RemoteSource($this->buffer,$position + 1),
+						7 => new Parsers\BroadcastTimestamp($this->buffer,$position + 1),
+						8 => new Parsers\BroadcastPart($this->buffer,$position + 1),
+						9 => new Parsers\Emojis($this->buffer,$position + 1),
+						10 => new Parsers\Participants($this->buffer,$position + 1),
+						11 => new Parsers\OutboundBlock($this->buffer,$position + 1),
+						12 => new Parsers\SubchainRequest($this->buffer,$position + 1),
+						default => null
+					};
+				} catch(\Throwable $error){
+					error_log($error->getMessage());
+					continue;
+				}
+				if(is_null($update) === false):
+					$this->emit($update::TYPE,$update);
+				endif;
+			endwhile;
+		} finally {
+			$this->buffer = substr($this->buffer,$offset);
+		}
+	}
+	public function close() : void {
+		if(is_null($this->cancel) === false):
+			call_user_func($this->cancel);
+			$this->cancel = null;
+			$this->buffer = strval(null);
+		endif;
 	}
 	public function __toString() : string {
 		return strval($this->fd);
 	}
 	public function __destruct(){
-		call_user_func($this->cancel);
+		$this->close();
 	}
 }
 
