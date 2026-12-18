@@ -50,7 +50,8 @@
         ],
         "post-update-cmd": [
             "cd ext && bash install.sh"
-        ]
+        ],
+        "test": "php tests/run.php"
     },
     "suggest": {
         "ext-swoole": "Required for high-performance Swoole coroutine support ( > 5.0.0 )",
