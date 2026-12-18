@@ -62,10 +62,11 @@ function requestCall(Incoming & IsPrivate $update) : void {
 		$protocol = $tgcalls->get_protocol();
 		try {
 			$client->account->updateStatus(offline : false);
-			$request = $client->phone->requestCall(user_id : $client->get_input_user($chat_id),random_id : random_int(0,PHP_INT_MAX),g_a_hash : $g_a_hash,protocol : $protocol);
+			$request = $client->phone->requestCall(user_id : $client->get_input_user($chat_id),random_id : random_int(0,0x7fffffff),g_a_hash : $g_a_hash,protocol : $protocol);
 			$calls[$chat_id] = $request->phone_call->id;
 			$update->reply(message : '✅ Calling you...');
 		} catch(Throwable){
+			$handler->stop();
 			$update->reply(message : '❌ The process failed !');
 		}
 	} else {

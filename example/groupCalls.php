@@ -58,14 +58,16 @@ function joinCall(Incoming & IsSuperGroup $update) : void {
 		);
 		$tgcalls->set_stream(microphone : $audio);
 		$result = $client->phone->joinGroupCall(call : $call,join_as : $client->get_input_peer('me'),params : $client->dataJSON(data : $params_json));
-		foreach($result->updates as $update){
-			if($update->getClass() === 'updateGroupCallConnection'){
-				$tgcalls->connect(params_json : $update->params->data);
+		foreach($result->updates as $connection){
+			if($connection->getClass() === 'updateGroupCallConnection'){
+				$tgcalls->connect(params_json : $connection->params->data);
 				$calls[$chat_id] = $tgcalls;
 				$update->reply(message : '✅ We are successfully broadcasting audio in the group call');
 				return;
 			}
 		}
+		$tgcalls->stop();
+		$tgcalls->close();
 		$update->reply(message : '❌ The process failed !');
 	} else {
 		$update->reply(message : '⚠️ No calls have been made in this group...');
@@ -116,6 +118,7 @@ function stateCall(Incoming & IsSuperGroup $update) : void {
 														'Video Paused : '.($state->video_paused ? '✅' : '❌').chr(10).
 														'Video Stopped : '.($state->video_stopped ? '✅' : '❌').chr(10).
 														'Presentation Paused : '.($state->presentation_paused ? '✅' : '❌').chr(10).
+														'Presentation Stopped : '.($state->presentation_stopped ? '✅' : '❌').chr(10).
 														chr(10).
 														'Cpu usage : '.$cpu);
 	} else {
@@ -136,6 +139,26 @@ function toggleFeature(Incoming & IsSuperGroup $update) : void {
 		} else {
 			$update->reply(message : '❌ The process failed !');
 		}
+	} else {
+		$update->reply(message : '⚠️ The bot has not yet joined call...');
+	}
+}
+
+#[Filter(new NewMessage(new Command('leave')))]
+function leaveCall(Incoming & IsSuperGroup $update) : void {
+	global $calls;
+	$client = $update->getClient();
+	$chat_id = $update->getPeerId();
+	$tgcalls = $calls[$chat_id] ?? null;
+	if(is_null($tgcalls) === false){
+		unset($calls[$chat_id]);
+		$tgcalls->stop();
+		$tgcalls->close();
+		$call = $client->get_full_peer($update->message->peer_id)->call;
+		if(is_null($call) === false){
+			$client->phone->leaveGroupCall(call : $call,source : 0);
+		}
+		$update->reply(message : '✅ We left the group call');
 	} else {
 		$update->reply(message : '⚠️ The bot has not yet joined call...');
 	}
