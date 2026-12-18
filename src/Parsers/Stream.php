@@ -6,8 +6,6 @@ namespace Tak\Tgcalls\Parsers;
 
 use Tak\Tgcalls\Event;
 
-use Tak\Liveproto\Utils\Binary;
-
 use TgCalls\StreamType;
 
 use TgCalls\StreamDevice;
@@ -19,10 +17,11 @@ class Stream {
 
 	public const Event TYPE = Event::Stream;
 
-	public function __construct(Binary $reader){
-		$this->chat_id = $reader->readLong();
-		$this->type = StreamType::cases()[$reader->readInt()];
-		$this->device = StreamDevice::cases()[$reader->readInt()];
+	public function __construct(string $data,int $offset = 0){
+		$result = unpack('Pchat_id/ltype/ldevice',$data,$offset);
+		$this->chat_id = $result['chat_id'];
+		$this->type = StreamType::cases()[$result['type']];
+		$this->device = StreamDevice::cases()[$result['device']];
 	}
 }
 

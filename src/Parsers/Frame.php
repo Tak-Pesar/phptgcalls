@@ -6,8 +6,6 @@ namespace Tak\Tgcalls\Parsers;
 
 use Tak\Tgcalls\Event;
 
-use Tak\Liveproto\Utils\Binary;
-
 use TgCalls\StreamMode;
 
 use TgCalls\StreamDevice;
@@ -26,21 +24,20 @@ class Frame {
 
 	public const Event TYPE = Event::Frame;
 
-	public function __construct(Binary $reader){
-		$this->chat_id = $reader->readLong();
-		$this->mode = StreamMode::cases()[$reader->readInt()];
-		$this->device = StreamDevice::cases()[$reader->readInt()];
-		$this->ssrc = $reader->readLong();
-		$length = $reader->readInt();
-		$this->frame_data = $reader->read($length);
-		$struct = $reader->read(8 + 2 + 2 + 2);
-		if($result = @unpack('Ptimestamp/vwidth/vheight/vrotation',$struct)):
-			$this->timestamp = $result['timestamp'];
-			$this->width = $result['width'];
-			$this->height = $result['height'];
-			$this->rotation = $result['rotation'];
-		endif;
-		$this->count = $reader->readLong();
+	public function __construct(string $data,int $offset = 0){
+		$result = unpack('Pchat_id/lmode/ldevice/Pssrc/Vlength',$data,$offset);
+		$this->chat_id = $result['chat_id'];
+		$this->mode = StreamMode::cases()[$result['mode']];
+		$this->device = StreamDevice::cases()[$result['device']];
+		$this->ssrc = $result['ssrc'];
+		$offset += 8 + 4 + 4 + 8 + 4;
+		$this->frame_data = substr($data,$offset,$result['length']);
+		$result = unpack('Ptimestamp/vwidth/vheight/vrotation/Pcount',$data,$offset + $result['length']);
+		$this->timestamp = $result['timestamp'];
+		$this->width = $result['width'];
+		$this->height = $result['height'];
+		$this->rotation = $result['rotation'];
+		$this->count = $result['count'];
 	}
 }
 

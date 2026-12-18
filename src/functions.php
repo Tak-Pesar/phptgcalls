@@ -4,11 +4,9 @@ declare(strict_types = 1);
 
 namespace Tak\Tgcalls;
 
-use Tak\Liveproto\Tl\Types\Other\PhoneCall;
-
 use TgCalls\RtcServer;
 
-function parse_connections(PhoneCall $phoneCall) : array {
+function parse_connections(object $phoneCall) : array {
 	$servers = [];
 	foreach($phoneCall->connections as $connection):
 		if($connection->getClass() === 'phoneConnectionWebrtc'):
@@ -25,7 +23,7 @@ function parse_connections(PhoneCall $phoneCall) : array {
 				peer_tag : strval(null)
 			);
 		elseif($connection->getClass() === 'phoneConnection'):
-			 $servers []= new RtcServer(
+			$servers []= new RtcServer(
 				id : $connection->id,
 				ipv4 : $connection->ip,
 				ipv6 : $connection->ipv6,

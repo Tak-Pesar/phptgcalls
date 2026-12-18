@@ -6,8 +6,6 @@ namespace Tak\Tgcalls;
 
 use Tak\Liveproto\Network\Client;
 
-use Tak\Asyncio\Loop;
-
 use TgCalls\DhConfig;
 
 use TgCalls\StreamMode;
@@ -22,6 +20,8 @@ use TgcallsClient;
 
 use TgcallsEvents;
 
+use function Tak\Asyncio\async;
+
 /**
  * @mixin TgcallsClient
  */
@@ -31,6 +31,12 @@ final class Driver extends Wrapper {
 	public function __construct(public readonly Client $client,public readonly int $chat_id,? array $enabledEvents = null){
 		if($client->connected === false){
 			throw new \InvalidArgumentException('Client is not connected');
+		}
+		if(extension_loaded('phptgcalls') === false){
+			throw new \RuntimeException('The phptgcalls extension is not loaded');
+		}
+		if(version_compare(PHP_TGCALLS_VERSION,'0.1.0','<')){
+			throw new \RuntimeException('The phptgcalls extension is outdated , rebuild it with the installer');
 		}
 		$tgcalls = new TgcallsClient($chat_id);
 		$events = new TgcallsEvents($tgcalls);
@@ -59,8 +65,12 @@ final class Driver extends Wrapper {
 	protected function emit(Event $event,? object $struct = null) : void {
 		$callbacks = $this->listeners[$event->value] ?? array();
 		foreach($callbacks as $callback):
-			Loop::queue($callback(...),$struct);
+			async($callback(...),$struct)->catch(fn(\Throwable $error) : bool => error_log($error->getMessage()));
 		endforeach;
+	}
+	public function close() : void {
+		parent::close();
+		$this->listeners = array();
 	}
 	public function __call(string $name,array $arguments) : mixed {
 		return call_user_func_array([$this->tgcalls,$name],$arguments);

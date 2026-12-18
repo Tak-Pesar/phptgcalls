@@ -1,6 +1,8 @@
 #!/bin/bash
 set -e
 
+cd "$(dirname "${BASH_SOURCE[0]}")"
+
 echo "Checking for Clang installation..."
 
 if ! command -v clang &>/dev/null; then
@@ -44,7 +46,9 @@ if ! command -v cargo &> /dev/null; then
     source "$HOME/.cargo/env"
 else
     echo "Cargo is installed. Updating Rust toolchain..."
-    rustup update
+    if command -v rustup &> /dev/null; then
+        rustup update || echo "Could not update Rust toolchain , using the installed one"
+    fi
 fi
 
 echo "Cleaning and building the project in release mode..."
@@ -62,7 +66,7 @@ else
 fi
 echo "Detected OS : $OS , using extension : $EXT_SUFFIX"
 
-EXT_FILE=$(find / -type f -iname "libphptgcalls.${EXT_SUFFIX}" 2>/dev/null | head -n 1)
+EXT_FILE=$(find target/release -maxdepth 1 -type f -iname "*phptgcalls.${EXT_SUFFIX}" 2>/dev/null | head -n 1)
 if [ -z "$EXT_FILE" ]; then
     echo "Error : No extension file found in target/release"
     exit 1
@@ -80,7 +84,7 @@ OUTPUT_FILE="$EXT_DIR/phptgcalls.$EXT_SUFFIX"
 
 cp "$EXT_FILE" "$OUTPUT_FILE" || { echo "Failed to copy extension file"; exit 1; }
 
-NTGCALLS_LIB=$(find / -type f -name "libntgcalls.${EXT_SUFFIX}" 2>/dev/null | head -n 1)
+NTGCALLS_LIB=$(find ntgcalls -type f -iname "*ntgcalls.${EXT_SUFFIX}" 2>/dev/null | head -n 1)
 if [ -z "$NTGCALLS_LIB" ]; then
     echo "Error : libntgcalls.${EXT_SUFFIX} not found"
     exit 1
@@ -89,9 +93,16 @@ fi
 cp "$NTGCALLS_LIB" "$EXT_DIR/"
 
 PHP_INI=$(php --ini | awk -F': ' '/Loaded Configuration File/ {print $2}' | xargs)
-if [ -z "$PHP_INI" ]; then
-    echo "Error : Could not find php.ini file"
-    exit 1
+if [ -z "$PHP_INI" ] || [ "$PHP_INI" == "(none)" ]; then
+    PHP_INI_DIR=$(php --ini | awk -F': ' '/Configuration File \(php.ini\) Path/ {print $2}' | xargs)
+    if [ -z "$PHP_INI_DIR" ]; then
+        echo "Error : Could not find php.ini file"
+        exit 1
+    fi
+    mkdir -p "$PHP_INI_DIR"
+    PHP_INI="$PHP_INI_DIR/php.ini"
+    touch "$PHP_INI"
+    echo "Created php.ini file : $PHP_INI"
 fi
 
 if grep -q "^extension=phptgcalls.$EXT_SUFFIX" "$PHP_INI"; then

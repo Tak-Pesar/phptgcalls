@@ -6,8 +6,6 @@ namespace Tak\Tgcalls\Parsers;
 
 use Tak\Tgcalls\Event;
 
-use Tak\Liveproto\Utils\Binary;
-
 use TgCalls\StreamStatus;
 
 use TgCalls\StreamDevice;
@@ -20,11 +18,12 @@ class RemoteSource {
 
 	public const Event TYPE = Event::RemoteSource;
 
-	public function __construct(Binary $reader){
-		$this->chat_id = $reader->readLong();
-		$this->ssrc = $reader->readInt();
-		$this->state = StreamStatus::cases()[$reader->readInt()];
-		$this->device = StreamDevice::cases()[$reader->readInt()];
+	public function __construct(string $data,int $offset = 0){
+		$result = unpack('Pchat_id/Vssrc/lstate/ldevice',$data,$offset);
+		$this->chat_id = $result['chat_id'];
+		$this->ssrc = $result['ssrc'];
+		$this->state = StreamStatus::cases()[$result['state']];
+		$this->device = StreamDevice::cases()[$result['device']];
 	}
 }
 

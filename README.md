@@ -40,7 +40,7 @@ It integrates seamlessly with **[LiveProto](https://github.com/TakNone/LiveProto
 | 📺 **Screen** | Screen sharing & presentation mode |
 | 🔄 **Async** | Fully asynchronous — built for **Fibers** & **Swoole** |
 | 🔐 **Crypto** | DH key exchange, encryption params, signaling |
-| 📡 **Events** | Stream, connection, upgrade, frame, and signaling event streams |
+| 📡 **Events** | Stream, connection, upgrade, frame, signaling, emojis and conference event streams |
 | ⚡ **Performance** | Rust-powered native code, minimal overhead |
 | 🧩 **Ecosystem** | First-class [LiveProto](https://github.com/TakNone/LiveProto) integration |
 
@@ -107,6 +107,16 @@ cd vendor/taknone/phptgcalls/ext
 
 sudo bash install.sh
 ```
+
+> [!NOTE]
+> The installer builds against **NTgCalls v3.0.7** , set `NTGCALLS_VERSION` to build against another release :
+
+```bash
+sudo NTGCALLS_VERSION=v3.0.7 bash install.sh
+```
+
+> [!IMPORTANT]
+> The PHP library and the native extension are released together , rebuild the extension every time you update the package
 
 ---
 
@@ -177,6 +187,28 @@ Loop::run();
 
 ---
 
+## 📡 Events
+
+```php
+use Tak\Tgcalls\Event;
+
+$tgcalls = new Driver(client : $client,chat_id : $chat_id,enabledEvents : array(Event::Connection,Event::Stream));
+
+$tgcalls->on(Event::Connection,function(object $event) : void {
+	var_dump($event->state);
+});
+
+$tgcalls->on(Event::Stream,function(object $event) use($tgcalls) : void {
+	$tgcalls->stop();
+	$tgcalls->close();
+});
+```
+
+> [!NOTE]
+> A `Driver` stays alive while it listens for its events , call `close()` when the call is over to release it. The update handler of `createUpdateHandler()` does it itself when a private call is discarded or the connection is lost
+
+---
+
 ## 🔗 Integration with LiveProto
 
 TgCalls is designed to work hand-in-hand with **[LiveProto](https://github.com/TakNone/LiveProto)** :
@@ -196,6 +228,17 @@ TgCalls is designed to work hand-in-hand with **[LiveProto](https://github.com/T
 ## 🧪 Examples
 
 * Explore the [`example/`](example/) directory
+
+---
+
+## 🔬 Tests
+
+> [!NOTE]
+> The tests run offline , they drive real NTgCalls instances through the mock data center of the LiveProto tests :
+
+```bash
+php tests/run.php --extension=ext/target/release/libphptgcalls.so
+```
 
 ---
 
